@@ -10,9 +10,10 @@ The latest `main` branch of **PotholeAI** is actively maintained for the FAST-NU
 
 ## Security Practices
 
-- **Client-Side Media Processing:** Uploaded road images, videos, and live webcam streams (`navigator.mediaDevices.getUserMedia`) are processed locally in the browser session using object URLs (`URL.createObjectURL`) and revoked when removed.
-- **No Hardcoded Secrets:** No API keys, credentials, or private tokens are stored in the repository. Environment-specific variables must be stored in local `.env.local` files (which are excluded via `.gitignore`).
-- **Strict Dependency Hygiene:** All third-party dependencies are locked via `package-lock.json`.
+- **Server-side detection.** Previews stay in the browser. When a scan runs, the selected image, captured camera still, or video is sent to the configured FastAPI server. The live camera stream stays in the browser. The server uses temporary storage for upload processing and cleans up staged video files when a job finishes or is cancelled. The application has no persistent media storage. Hosting and proxy access logs can retain request metadata.
+- **Upload safeguards.** Image and video routes validate size and media format. Each API worker limits scan requests per IP and across all clients before multipart parsing and allows one image scan and one video scan at a time. CORS grants browser access to configured origins. The endpoints accept anonymous requests, so use network-level access restrictions for a team-only demo.
+- **Secrets and model weights.** Keep local credentials in ignored environment files and server credentials in the host environment. Values prefixed with `VITE_` are public. Mount the trusted checkpoint read-only and keep it outside Git and container images.
+- **Dependencies.** Frontend versions are locked by `package-lock.json`. Direct backend versions are pinned in `backend/requirements.txt`.
 
 ## Reporting a Vulnerability
 

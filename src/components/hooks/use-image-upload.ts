@@ -3,9 +3,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 export interface UseImageUploadProps {
   onUpload?: (url: string, file?: File) => void;
   onFilesUpload?: (files: File[]) => void;
+  createPreview?: boolean;
 }
 
-export function useImageUpload({ onUpload, onFilesUpload }: UseImageUploadProps = {}) {
+export function useImageUpload({ onUpload, onFilesUpload, createPreview = true }: UseImageUploadProps = {}) {
   const previewRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -24,7 +25,8 @@ export function useImageUpload({ onUpload, onFilesUpload }: UseImageUploadProps 
       onFilesUpload?.(filesArray);
 
       const file = filesArray[0];
-      if (file) {
+      if (file && createPreview) {
+        if (previewRef.current) URL.revokeObjectURL(previewRef.current);
         setFileName(file.name);
         const url = URL.createObjectURL(file);
         setPreviewUrl(url);
@@ -32,7 +34,7 @@ export function useImageUpload({ onUpload, onFilesUpload }: UseImageUploadProps 
         onUpload?.(url, file);
       }
     },
-    [onUpload, onFilesUpload]
+    [onUpload, onFilesUpload, createPreview]
   );
 
   const handleRemove = useCallback(() => {

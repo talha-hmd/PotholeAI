@@ -9,10 +9,31 @@ dist-ssr/
 build/
 *.local
 
+# Model weights and local verification
+*.pt
+*.pth
+.model-verification.local/
+
+# Python environments, caches, and temporary uploads
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tmp/
+potholeai-video-*/
+*.tmp
+
 # Environment & Secrets (Security)
 .env
 .env.*
+*.env
 !.env.example
+.vercel/
+.aws/
+.oci/
 *.pem
 *.key
 *.crt
