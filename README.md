@@ -12,15 +12,15 @@
 
 ## Overview
 
-**PotholeAI** is a computer-vision web application designed to detect road potholes, open manholes, and street surface hazards in real time. Inspired by modern minimalist design systems, it combines a high-craft marketing experience with an interactive **Road Footage Scanner & Analytics Modal** where users can upload road photos/videos or use their live in-app camera to inspect road damage.
+**PotholeAI** is a computer-vision web application that detects potholes in road images, camera stills, and short videos. The React scanner sends selected media to a FastAPI server running YOLO26m on CPU.
 
 ### Key Highlights
-- **61.1% mAP50 Overall Accuracy** & **69.2% Pothole Precision** at **15ms Real-Time Detection Speed**.
+- **YOLO26m validation** · mAP@50 **78.88%**, precision **79.21%**, recall **72.48%**, mAP@50–95 **49.79%**, and peak F1 **0.76** at confidence **0.385**. The best checkpoint was epoch 97 of 100, trained at a size of 800 px.
 - **Interactive Road Scanner Modal:**
   - Drag-and-drop multi-file upload queue for both **road images and videos** (`useImageUpload`) plus live **In-App Camera** capture.
   - **Gemini-Style WebGL Glyph Shimmer (`GlyphBackground`):** Custom WebGL fragment shader rendering animated glyph clouds and wave ripples while road media is being scanned.
   - **Interactive `Before / After` Split Comparison Slider:** Compare raw road frames against AI bounding-box detections with a spring-animated pill handle.
-  - **Companion Analytics & Settings Panel:** Collapsible **`Settings`** (`Confidence Threshold` & `Frame Skip` sliders), **`Results`** (step-by-step progressive `TaskSteps` loader for `mAP50`, `Precision`, `Recall`, and `F1-Score`), and **`Summary`** cards, plus 1-click report downloads.
+  - **Companion Analytics & Settings Panel:** Collapsible **`Settings`** (`Confidence Threshold` and `Frame Skip`), **`Results`**, and **`Summary`** cards show detections and video sampling results with downloadable reports.
 - **Motion & Micro-Interactions:**
   - Scroll-morphing glassmorphic navbar that collapses into a floating circular menu trigger on scroll down.
   - Light-mode interactive hover grid background (`InteractiveGrid`), pointer-origin radial fill buttons (`OriginButton`), and `ShimmerButton` CTAs.
@@ -33,8 +33,9 @@
 ### 1. Hero Section & Scroll-Morphing Glassmorphic Navbar
 ![Hero Section](docs/screenshots/hero.png)
 
-### 2. Real-Time Model Benchmarks (`61.1% mAP50` · `69.2% Precision` · `15ms Speed`)
-![Model Benchmarks](docs/screenshots/stats.png)
+### 2. Model Validation Cards
+
+See the current validation values in Key Highlights.
 
 ### 3. Live Bounding-Box Pothole Tracking Demo
 ![Live Pothole Tracking](docs/screenshots/live-detection.png)
@@ -43,7 +44,7 @@
 ![Use Cases](docs/screenshots/use-cases.png)
 
 ### 5. Interactive Road Scanner & Analytics Panel (`Settings`, `Results`, `Summary`)
-![Road Scanner Modal](docs/screenshots/scanner-modal.png)
+![Earlier scanner interface](docs/screenshots/scanner-modal.png)
 
 ---
 
@@ -53,6 +54,7 @@
 | :--- | :--- |
 | **Framework** | React 19 + TypeScript 5.7 |
 | **Build Tool** | Vite 6 |
+| **Detection API** | FastAPI, Ultralytics YOLO26m, PyTorch CPU, PyAV |
 | **Styling** | Tailwind CSS v4 (`@tailwindcss/vite`) + `Funnel Sans` & `Geist Mono` |
 | **Animations** | Framer Motion 12 + Custom WebGL Fragment Shaders (`GlyphBackground`) |
 | **Smooth Scroll** | Lenis (`lenis`) |
@@ -64,7 +66,9 @@
 
 ```text
 PotholeAI/
+├── backend/                     # FastAPI routes, CPU inference, and Dockerfile
 ├── docs/
+│   ├── DEPLOYMENT.md            # Free hosting and team handoff
 │   └── screenshots/              # High-resolution UI screenshots for documentation
 ├── public/
 │   └── assets/                   # Optimized WebP illustrations, SVG brand icon & hero video
@@ -95,6 +99,7 @@ PotholeAI/
 │   │   ├── StatsSection.tsx
 │   │   └── UseCasesSection.tsx
 │   ├── lib/
+│   │   ├── scannerApi.ts         # Requests and video progress from FastAPI
 │   │   └── utils.ts              # Tailwind class merging & deduplication utility
 │   ├── App.tsx
 │   ├── index.css
@@ -122,13 +127,13 @@ git clone https://github.com/talha-hmd/PotholeAI.git
 cd PotholeAI
 
 # 2. Install dependencies
-npm install
+npm ci
 
 # 3. Start the Vite development server
 npm run dev
 ```
 
-Open **`http://127.0.0.1:5173/`** in your browser.
+Open **`http://127.0.0.1:5173/`** in your browser. For scanner inference, follow the [backend setup](backend/README.md) and set `VITE_API_BASE_URL` in `.env.local` using the root example. See [deployment and team handoff](docs/DEPLOYMENT.md) for the free hosting setup.
 
 ### Production Build
 

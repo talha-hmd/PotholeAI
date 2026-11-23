@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { motion, useInView, animate } from 'framer-motion';
 
 interface StatItemProps {
-  target: number;
+  target: number | string;
   decimals: number;
   suffix: string;
   label: string;
@@ -21,6 +21,7 @@ const AnimatedStat: React.FC<StatItemProps> = ({
   const [displayValue, setDisplayValue] = useState<string>((0).toFixed(decimals));
 
   useEffect(() => {
+    if (typeof target === 'string') return;
     if (!isInView) {
       setDisplayValue((0).toFixed(decimals));
       return;
@@ -54,7 +55,7 @@ const AnimatedStat: React.FC<StatItemProps> = ({
         className="text-[52px] md:text-[72px] font-normal tracking-[-2.2px] md:tracking-[-3px] text-black leading-none select-none tabular-nums"
         style={{ fontFamily: 'var(--font-sans)', color: 'color(display-p3 0 0 0)' }}
       >
-        {displayValue}
+        {typeof target === 'string' ? target : displayValue}
         <span>{suffix}</span>
       </div>
       <p
@@ -92,8 +93,8 @@ export const StatsSection: React.FC = () => {
           className="text-[15px] md:text-[16px] font-[360] text-center leading-[22px] md:leading-6 tracking-[-0.15px] md:tracking-[-0.16px] max-w-[340px] md:max-w-[600px]"
           style={{ color: 'color(display-p3 0.4155 0.4471 0.5105)' }}
         >
-          We trained our AI on thousands of real road photos, so it spots potholes quickly and
-          accurately while you drive.
+          YOLO26m validation · Best epoch 97/100 · 800 px training size.
+          Recall 72.48%, mAP@50–95 49.79%, peak F1 0.76 at confidence 0.385.
         </motion.p>
       </div>
 
@@ -101,24 +102,24 @@ export const StatsSection: React.FC = () => {
       <div className="mt-[44px] md:mt-[68px] w-full max-w-[1000px]">
         <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[#d1d5dc]">
           <AnimatedStat
-            target={61.1}
-            decimals={1}
+            target={78.88}
+            decimals={2}
             suffix="%"
-            label="overall detection accuracy"
+            label="validation mAP@50"
             delay={0.05}
           />
           <AnimatedStat
-            target={69.2}
-            decimals={1}
+            target={79.21}
+            decimals={2}
             suffix="%"
-            label="pothole detection precision"
+            label="validation precision"
             delay={0.18}
           />
           <AnimatedStat
-            target={15}
+            target="CPU"
             decimals={0}
-            suffix="ms"
-            label="real-time detection speed"
+            suffix=""
+            label="image and video detection"
             delay={0.3}
           />
         </div>

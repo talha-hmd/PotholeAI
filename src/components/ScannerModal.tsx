@@ -26,74 +26,42 @@ import { TaskSteps, type TaskStep } from '@/components/ui/task-steps';
 import { useImageUpload } from '@/components/hooks/use-image-upload';
 import { useSliderWithInput } from '@/components/hooks/use-slider-with-input';
 import { cn } from '@/lib/utils';
+import {
+  detectImage, detectVideo,
+  type Detection, type DetectionResult, type VideoDetectionResult, type VideoFrameResult, type VideoProgress,
+} from '@/lib/scannerApi';
 
 interface ScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
+type CompletedScan = { status: 'scanned'; confidence: number } & (
+  | { kind: 'image'; result: DetectionResult }
+  | { kind: 'video'; result: VideoDetectionResult; frameSkip: number }
+);
+
+type ScanState =
+  | { status: 'pending' }
+  | { status: 'scanning'; progress?: VideoProgress }
+  | CompletedScan
+  | { status: 'error'; message: string };
+
+function matchesSettings(scan: CompletedScan, confidence: number, frameSkip: number) {
+  return scan.confidence === confidence && (scan.kind === 'image' || scan.frameSkip === frameSkip);
+}
+
 interface QueuedMediaItem {
   id: string;
-  name: string;
-  sizeLabel: string;
+  file: File;
   url: string;
   type: 'image' | 'video';
-  status: 'pending' | 'scanning' | 'scanned';
-  potholeCount: number;
-  metrics: {
-    map50: string;
-    precision: string;
-    recall: string;
-    f1: string;
-  };
-  boxes: Array<{
-    left: string;
-    top: string;
-    width: string;
-    height: string;
-    confidence: string;
-  }>;
+  scan: ScanState;
 }
 
-interface SummaryCardItem {
-  id: string;
-  heading: string;
-  statement: string;
-}
-
-const SUMMARY_CARDS: SummaryCardItem[] = [
-  {
-    id: 'map50',
-    heading: 'Overall Accuracy',
-    statement:
-      'Spots and frames road potholes with 61.1% mAP50 accuracy across every street.',
-  },
-  {
-    id: 'precision',
-    heading: 'Pothole Precision',
-    statement:
-      '69.2% of red boxes drawn by the AI are real potholes rather than road shadows.',
-  },
-  {
-    id: 'recall',
-    heading: 'Hazard Recall',
-    statement:
-      'Catches 58.4% of damaged road spots on the first pass at 15ms per frame.',
-  },
-  {
-    id: 'f1',
-    heading: 'Model Balance',
-    statement:
-      'Maintains a 63.3% F1-score for steady, reliable pothole detection in real time.',
-  },
-];
-
-const DEFAULT_METRICS: QueuedMediaItem['metrics'] = {
-  map50: '61.1%',
-  precision: '69.2%',
-  recall: '58.4%',
-  f1: '63.3%',
-};
+const VIDEO_EXTENSION = /\.(avi|m4v|mov|mp4|webm)$/i;
+const IMAGE_EXTENSION = /\.(jpe?g|png|webp)$/i;
+const formatConfidence = (value: number) => `${(value * 100).toFixed(1)}%`;
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -103,6 +71,122 @@ function formatFileSize(bytes: number): string {
   return `${mb.toFixed(2)}MB`;
 }
 
+function DetectionOverlay({ result, comparison = false, contain = false, displayAspect }: {
+  result: { width: number; height: number; detections: Detection[] };
+  comparison?: boolean;
+  contain?: boolean;
+  displayAspect?: number;
+}) {
+  const { width, height, detections } = result;
+  const aspect = displayAspect ?? width / height;
+  const fit = contain ? 'min' : 'max';
+
+  return (
+    <div className="absolute inset-0 pointer-events-none" style={{ containerType: 'size' }}>
+      {/* Match the centered image or video content inside the preview. */}
+      <div
+        className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+        style={{
+          width: `${fit}(100cqw, calc(100cqh * ${aspect}))`,
+          height: `${fit}(100cqh, calc(100cqw / ${aspect}))`,
+        }}
+      >
+        {detections.map(({ bbox: [x1, y1, x2, y2], class_name, confidence }, index) => (
+          <div
+            key={index}
+            className={cn(
+              'absolute border-2 border-[#ef4444] rounded-[6px] pointer-events-none',
+              comparison ? 'bg-[#ef4444]/18' : 'bg-[#ef4444]/15'
+            )}
+            style={{
+              left: `${(x1 / width) * 100}%`,
+              top: `${(y1 / height) * 100}%`,
+              width: `${((x2 - x1) / width) * 100}%`,
+              height: `${((y2 - y1) / height) * 100}%`,
+            }}
+          >
+            <span
+              className="absolute -top-5 left-0 bg-[#ef4444] text-white text-[10px] font-bold px-1.5 py-0.5 rounded-t whitespace-nowrap"
+              style={{ fontFamily: 'var(--font-geist-mono)' }}
+            >
+              {class_name} {formatConfidence(confidence)}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function VideoPreview({ url, result }: { url: string; result?: VideoDetectionResult }) {
+  const playerRef = useRef<HTMLVideoElement>(null);
+  const [frame, setFrame] = useState<VideoFrameResult>();
+  const [displayAspect, setDisplayAspect] = useState<number>();
+  const [playbackError, setPlaybackError] = useState(false);
+  const syncAspect = (event: React.SyntheticEvent<HTMLVideoElement>) => {
+    const { videoWidth, videoHeight } = event.currentTarget;
+    if (videoWidth && videoHeight) setDisplayAspect(videoWidth / videoHeight);
+  };
+
+  const updateFrame = useCallback((time: number) => {
+    let displayed: VideoFrameResult | undefined;
+    if (result) {
+      // Keep the last sampled frame until the next sample is reached.
+      for (const sample of result.frames) {
+        if (sample.timestamp > time + 0.000001) break;
+        displayed = sample;
+      }
+    }
+    setFrame(displayed);
+  }, [result]);
+
+  useEffect(() => {
+    const video = playerRef.current;
+    if (!video) return;
+    updateFrame(video.currentTime);
+    if (!result || !video.requestVideoFrameCallback) return;
+
+    let callback: number;
+    const syncFrame: VideoFrameRequestCallback = (_, metadata) => {
+      updateFrame(metadata.mediaTime);
+      callback = video.requestVideoFrameCallback(syncFrame);
+    };
+    callback = video.requestVideoFrameCallback(syncFrame);
+    return () => video.cancelVideoFrameCallback(callback);
+  }, [result, updateFrame]);
+
+  return (
+    <>
+      <video
+        ref={playerRef}
+        src={url}
+        controls
+        autoPlay
+        playsInline
+        loop
+        muted
+        onLoadedMetadata={syncAspect}
+        onResize={syncAspect}
+        onSeeked={(event) => updateFrame(event.currentTarget.currentTime)}
+        onTimeUpdate={(event) => {
+          if (!event.currentTarget.requestVideoFrameCallback) updateFrame(event.currentTarget.currentTime);
+        }}
+        onError={() => setPlaybackError(true)}
+        className="w-full h-full object-contain bg-black"
+      />
+      {result && frame && !playbackError && (
+        <DetectionOverlay result={{ width: result.width, height: result.height, detections: frame.detections }}
+          contain displayAspect={displayAspect} />
+      )}
+      {playbackError && (
+        <div role="status" className="absolute bottom-12 left-3 right-3 px-3 py-1 rounded-full bg-white/90 backdrop-blur-md text-black text-center text-[11px] font-semibold shadow-xs pointer-events-none">
+          This browser could not play this video.
+        </div>
+      )}
+    </>
+  );
+}
+
 export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) => {
   const [mode, setMode] = useState<'camera' | 'upload'>('upload');
   const [mobileView, setMobileView] = useState<'scanner' | 'details'>('scanner');
@@ -110,9 +194,10 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const [queue, setQueue] = useState<QueuedMediaItem[]>([]);
-  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [activeId, setActiveId] = useState<string | null>(null);
 
   // Before/After comparison state (for images only)
   const [beforeAfterEnabled, setBeforeAfterEnabled] = useState<boolean>(false);
@@ -124,9 +209,6 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [resultsOpen, setResultsOpen] = useState<boolean>(false);
   const [summaryOpen, setSummaryOpen] = useState<boolean>(false);
-
-  // TaskSteps progression index (0..4) for the Results accordion
-  const [metricStepIndex, setMetricStepIndex] = useState<number>(0);
 
   // 21st.dev Slider + useSliderWithInput for Confidence Threshold & Frame Skip
   const confidenceControl = useSliderWithInput({
@@ -150,166 +232,164 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const scanTimerRef = useRef<number | null>(null);
-  const stepIntervalRef = useRef<number | null>(null);
+  const currentScanRef = useRef<{ id: string; controller: AbortController } | null>(null);
+  const previewUrlsRef = useRef(new Set<string>());
   const comparisonContainerRef = useRef<HTMLDivElement>(null);
 
-  const clearScanTimers = useCallback(() => {
-    if (scanTimerRef.current) {
-      window.clearTimeout(scanTimerRef.current);
-      scanTimerRef.current = null;
-    }
-    if (stepIntervalRef.current) {
-      window.clearInterval(stepIntervalRef.current);
-      stepIntervalRef.current = null;
-    }
+  const updateScan = useCallback((id: string, scan: ScanState) => {
+    setQueue((items) => items.map((item) => item.id === id ? { ...item, scan } : item));
   }, []);
 
-  const scanItemAtIndex = useCallback(
-    (targetIdx: number) => {
-      clearScanTimers();
+  const cancelScan = useCallback(() => {
+    const request = currentScanRef.current;
+    if (!request) return;
+    currentScanRef.current = null;
+    request.controller.abort();
+    updateScan(request.id, { status: 'pending' });
+  }, [updateScan]);
 
-      // Open Results accordion automatically and start stepping through the 4 metrics with TaskSteps
-      setResultsOpen(true);
-      setMetricStepIndex(0);
+  const scanItem = useCallback(async (item: QueuedMediaItem) => {
+    if (currentScanRef.current?.id === item.id) return;
+    cancelScan();
+    setResultsOpen(true);
+    const controller = new AbortController();
+    const request = { id: item.id, controller };
+    currentScanRef.current = request;
+    updateScan(item.id, { status: 'scanning' });
 
-      setQueue((prev) =>
-        prev.map((item, idx) =>
-          idx === targetIdx && item.status === 'pending'
-            ? { ...item, status: 'scanning' }
-            : item
-        )
-      );
+    const timeout = window.setTimeout(() => controller.abort(), item.type === 'video' ? 120_000 : 60_000);
+    try {
+      let scan: CompletedScan;
+      if (item.type === 'video') {
+        const result = await detectVideo(item.file, confidenceThreshold, frameSkip, controller.signal, (progress) => {
+          if (currentScanRef.current === request) updateScan(item.id, { status: 'scanning', progress });
+        });
+        scan = { status: 'scanned', kind: 'video', result, confidence: confidenceThreshold, frameSkip };
+      } else {
+        const result = await detectImage(item.file, confidenceThreshold, controller.signal);
+        scan = { status: 'scanned', kind: 'image', result, confidence: confidenceThreshold };
+      }
+      if (currentScanRef.current === request) {
+        controller.signal.throwIfAborted();
+        updateScan(item.id, scan);
+      }
+    } catch (error) {
+      if (currentScanRef.current === request) {
+        const message = controller.signal.aborted
+          ? 'The scan timed out. Try again.'
+          : error instanceof Error ? error.message : 'The file could not be scanned.';
+        updateScan(item.id, { status: 'error', message });
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      if (currentScanRef.current === request) currentScanRef.current = null;
+    }
+  }, [cancelScan, confidenceThreshold, frameSkip, updateScan]);
 
-      let stepCount = 0;
-      stepIntervalRef.current = window.setInterval(() => {
-        stepCount += 1;
-        setMetricStepIndex(stepCount);
-        if (stepCount >= 4 && stepIntervalRef.current) {
-          window.clearInterval(stepIntervalRef.current);
-          stepIntervalRef.current = null;
-        }
-      }, 420);
+  const selectItem = useCallback((item: QueuedMediaItem) => {
+    setActiveId(item.id);
+    setSliderPos(50);
+    if (item.scan.status === 'scanned' && matchesSettings(item.scan, confidenceThreshold, frameSkip)) {
+      cancelScan();
+    } else {
+      void scanItem(item);
+    }
+  }, [cancelScan, confidenceThreshold, frameSkip, scanItem]);
 
-      scanTimerRef.current = window.setTimeout(() => {
-        setMetricStepIndex(4);
-        setQueue((prev) =>
-          prev.map((item, idx) =>
-            idx === targetIdx && (item.status === 'scanning' || item.status === 'pending')
-              ? { ...item, status: 'scanned' }
-              : item
-          )
-        );
-      }, 1750);
-    },
-    [clearScanTimers]
-  );
+  const addFilesToQueue = useCallback((files: File[]) => {
+    const media = files.filter((file) => /^(image|video)\//.test(file.type)
+      || (!file.type && (IMAGE_EXTENSION.test(file.name) || VIDEO_EXTENSION.test(file.name))));
+    setUploadError(media.length ? null : 'Choose a JPEG, PNG, WebP, MP4, or WebM file.');
+    if (!media.length) return;
 
-  const addFilesToQueue = useCallback(
-    (files: File[]) => {
-      const validFiles = files.filter(
-        (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
-      );
-      if (validFiles.length === 0) return;
+    const addedItems = media.map((file): QueuedMediaItem => {
+      const type = file.type.startsWith('video/') || (!file.type && VIDEO_EXTENSION.test(file.name))
+        ? 'video'
+        : 'image';
+      const url = URL.createObjectURL(file);
+      previewUrlsRef.current.add(url);
+      return { id: url, file, url, type, scan: { status: 'pending' } };
+    });
 
-      const addedItems: QueuedMediaItem[] = validFiles.map((file, i) => {
-        const isVideo = file.type.startsWith('video/');
-        return {
-          id: `file-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-          name: file.name,
-          sizeLabel: formatFileSize(file.size),
-          url: URL.createObjectURL(file),
-          type: isVideo ? 'video' : 'image',
-          status: 'pending',
-          potholeCount: isVideo ? 4 : 2 + (i % 2),
-          metrics: { ...DEFAULT_METRICS },
-          boxes: [
-            { left: '38%', top: '60%', width: '35%', height: '25%', confidence: '93%' },
-            { left: '14%', top: '48%', width: '24%', height: '14%', confidence: '89%' },
-          ],
-        };
-      });
+    setQueue((items) => [...items, ...addedItems]);
+    setMode('upload');
+    selectItem(addedItems[0]);
+  }, [selectItem]);
 
-      setQueue((prev) => {
-        const firstNewIdx = prev.length;
-        const nextQueue = [...prev, ...addedItems];
-        setActiveIndex(firstNewIdx);
-        window.setTimeout(() => scanItemAtIndex(firstNewIdx), 20);
-        return nextQueue;
-      });
-      setMode('upload');
-    },
-    [scanItemAtIndex]
-  );
-
-  // 21st.dev useImageUpload hook integration
   const { fileInputRef, handleThumbnailClick, handleFileChange } = useImageUpload({
     onFilesUpload: addFilesToQueue,
+    createPreview: false,
   });
 
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
+  const closeScanner = useCallback(() => {
+    cancelScan();
+    onClose();
+  }, [cancelScan, onClose]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      cancelScan();
+      setMobileView('scanner');
     }
+  }, [isOpen, cancelScan]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!isOpen || mode !== 'camera' || mobileView !== 'scanner' || !video) return;
+
     setCameraActive(false);
-  }, []);
-
-  const startCamera = useCallback(async () => {
-    stopCamera();
     setCameraError(null);
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError('Camera is not available in this browser. Switch to Upload.');
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+    let cancelled = false;
+    navigator.mediaDevices.getUserMedia({
+      video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    }).then((stream) => {
+      if (cancelled) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
       }
-    } catch {
-      setCameraError(
-        'Camera access is turned off or no camera was found. You can upload road photos or videos instead.'
-      );
-    }
-  }, [facingMode, stopCamera]);
+      streamRef.current = stream;
+      video.srcObject = stream;
+    }).catch(() => {
+      if (!cancelled) {
+        setCameraError(
+          'Camera access is turned off or no camera was found. You can upload road photos or videos instead.'
+        );
+      }
+    });
 
-  useEffect(() => {
-    if (!isOpen) {
-      setMobileView('scanner');
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (isOpen && mode === 'camera' && mobileView === 'scanner') {
-      startCamera();
-    } else {
-      stopCamera();
-    }
-    return () => stopCamera();
-  }, [isOpen, mode, mobileView, startCamera, stopCamera]);
+    return () => {
+      cancelled = true;
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      video.srcObject = null;
+    };
+  }, [isOpen, mode, mobileView, facingMode]);
 
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') closeScanner();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, closeScanner]);
 
   useEffect(() => {
+    const previewUrls = previewUrlsRef.current;
     return () => {
-      clearScanTimers();
+      const request = currentScanRef.current;
+      currentScanRef.current = null;
+      request?.controller.abort();
+      previewUrls.forEach((url) => URL.revokeObjectURL(url));
+      previewUrls.clear();
     };
-  }, [clearScanTimers]);
+  }, []);
 
   const updateSliderFromClientX = useCallback((clientX: number) => {
     const container = comparisonContainerRef.current;
@@ -335,57 +415,38 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
     };
   }, [isDraggingSlider, updateSliderFromClientX]);
 
-  const activeItem = queue[activeIndex] ?? null;
-  const hasAnyImage = queue.some((item) => item.type === 'image');
-  const canUseBeforeAfter = Boolean(
-    mode === 'upload' && hasAnyImage && activeItem && activeItem.type === 'image'
-  );
+  const activeIndex = queue.findIndex((item) => item.id === activeId);
+  const activeItem = queue[activeIndex];
+  const activeScan = activeItem?.scan;
+  const completedScan = activeScan?.status === 'scanned' ? activeScan : null;
+  const canUseBeforeAfter = mode === 'upload' && activeItem?.type === 'image';
   const isBeforeAfterActive = canUseBeforeAfter && beforeAfterEnabled;
-  const showBeforeAfterView = isBeforeAfterActive && activeItem?.status === 'scanned';
+  const showBeforeAfterView = isBeforeAfterActive && completedScan !== null;
 
   const handleSelectIndex = (idx: number) => {
-    if (idx < 0 || idx >= queue.length) return;
-    setActiveIndex(idx);
-    setSliderPos(50);
-    const target = queue[idx];
-    if (target && target.status === 'pending') {
-      scanItemAtIndex(idx);
-    } else if (target && target.status === 'scanned') {
-      setMetricStepIndex(4);
-    }
+    if (queue[idx]) selectItem(queue[idx]);
   };
 
   const handleCapturePhoto = () => {
-    if (!videoRef.current) return;
     const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video?.videoWidth || !video.videoHeight || !stream) return;
+
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 1280;
-    canvas.height = video.videoHeight || 720;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-
-    const newItem: QueuedMediaItem = {
-      id: `capture-${Date.now()}`,
-      name: `camera-shot-0${queue.length + 1}.jpg`,
-      sizeLabel: '840.20KB',
-      url: dataUrl,
-      type: 'image',
-      status: 'pending',
-      potholeCount: 2,
-      metrics: { ...DEFAULT_METRICS },
-      boxes: [
-        { left: '36%', top: '58%', width: '36%', height: '24%', confidence: '92%' },
-        { left: '15%', top: '46%', width: '24%', height: '14%', confidence: '88%' },
-      ],
-    };
-
-    const nextIdx = queue.length;
-    setQueue((prev) => [...prev, newItem]);
-    setActiveIndex(nextIdx);
-    setMode('upload');
-    scanItemAtIndex(nextIdx);
+    ctx.drawImage(video, 0, 0);
+    canvas.toBlob((blob) => {
+      if (streamRef.current !== stream) return;
+      if (!blob) {
+        setCameraActive(false);
+        setCameraError('The photo could not be captured. Choose a file instead.');
+        return;
+      }
+      addFilesToQueue([new File([blob], `camera-shot-${queue.length + 1}.jpg`, { type: 'image/jpeg' })]);
+    }, 'image/jpeg', 0.92);
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
@@ -414,88 +475,124 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
     }
   };
 
-  const handleRemoveItem = (id: string, e: React.MouseEvent) => {
+  const handleRemoveItem = (item: QueuedMediaItem, e: React.MouseEvent) => {
     e.stopPropagation();
-    setQueue((prev) => {
-      const next = prev.filter((item) => item.id !== id);
-      if (activeIndex >= next.length) {
-        setActiveIndex(Math.max(0, next.length - 1));
-      }
-      if (next.length === 0) {
-        setMetricStepIndex(0);
-      }
-      return next;
-    });
+    if (currentScanRef.current?.id === item.id) cancelScan();
+    URL.revokeObjectURL(item.url);
+    previewUrlsRef.current.delete(item.url);
+    setQueue((items) => items.filter(({ id }) => id !== item.id));
+    if (item.id === activeId) {
+      const nextItem = queue[activeIndex + 1] ?? queue[activeIndex - 1];
+      if (nextItem && mode === 'upload') selectItem(nextItem);
+      else setActiveId(nextItem?.id ?? null);
+    }
   };
 
   const handleRemoveAll = () => {
-    clearScanTimers();
+    cancelScan();
+    previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    previewUrlsRef.current.clear();
     setQueue([]);
-    setActiveIndex(0);
-    setMetricStepIndex(0);
+    setActiveId(null);
+    setUploadError(null);
     setBeforeAfterEnabled(false);
   };
 
-  const handleDownloadResult = (item?: QueuedMediaItem | null) => {
-    const target = item ?? activeItem;
-    const metrics = target?.metrics ?? DEFAULT_METRICS;
+  const handleDownloadResult = (item: QueuedMediaItem) => {
+    if (item.scan.status !== 'scanned') return;
+    const scan = item.scan;
+    const dimensions = `${scan.result.width} × ${scan.result.height}`;
+    const formatDetection = ({ class_name, confidence, bbox }: Detection) =>
+      `${class_name} ${formatConfidence(confidence)} [${bbox.map((value) => value.toFixed(2)).join(', ')}]`;
+    const details = scan.kind === 'video' ? [
+      `Video Dimensions:     ${dimensions}`,
+      `Duration:              ${scan.result.duration.toFixed(3)} seconds`,
+      `Frame Skip:            ${scan.frameSkip}`,
+      `Sampled Frames:        ${scan.result.frames.length}`,
+      `Frames With Potholes:  ${scan.result.frames.filter(({ detections }) => detections.length).length}`,
+      '----------------------------------------------------',
+      'PER-FRAME DETECTIONS (x1, y1, x2, y2 in original video pixels)',
+      ...scan.result.frames.flatMap(({ timestamp, detections }) => [
+        `${timestamp.toFixed(3)}s — ${detections.length} detections`,
+        ...detections.map(formatDetection),
+      ]),
+    ] : [
+      `Image Dimensions:     ${dimensions}`,
+      `Detected Potholes:    ${scan.result.count}`,
+      '----------------------------------------------------',
+      'DETECTIONS (x1, y1, x2, y2 in original image pixels)',
+      ...scan.result.detections.map(formatDetection),
+      ...(scan.result.count === 0 ? ['No potholes detected.'] : []),
+    ];
     const reportLines = [
       '====================================================',
       'POTHOLEAI ROAD INSPECTION & ANALYTICS REPORT',
       '====================================================',
       `Timestamp:            ${new Date().toISOString()}`,
-      `File Name:            ${target ? target.name : 'road-inspection-batch'}`,
-      `Media Type:           ${target ? target.type.toUpperCase() : 'IMAGE/VIDEO'}`,
-      `File Size:            ${target ? target.sizeLabel : 'N/A'}`,
-      `Detected Potholes:    ${target ? target.potholeCount : 0}`,
-      '----------------------------------------------------',
-      'SCANNER SETTINGS',
-      `Confidence Threshold: ${confidenceThreshold.toFixed(2)}`,
-      `Frame Skip:           ${frameSkip} frames`,
-      '----------------------------------------------------',
-      'DETECTION METRICS',
-      `mAP50:                ${metrics.map50}`,
-      `Precision:            ${metrics.precision}`,
-      `Recall:               ${metrics.recall}`,
-      `F1-Score:             ${metrics.f1}`,
-      '----------------------------------------------------',
-      'METRIC SUMMARY',
-      ...SUMMARY_CARDS.map((c) => `- ${c.heading}: ${c.statement}`),
+      `File Name:            ${item.file.name}`,
+      `Media Type:           ${scan.kind.toUpperCase()}`,
+      `File Size:            ${formatFileSize(item.file.size)}`,
+      `Confidence Threshold: ${scan.confidence.toFixed(2)}`,
+      ...details,
       '====================================================',
     ].join('\n');
 
-    const blob = new Blob([reportLines], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(new Blob([reportLines], { type: 'text/plain;charset=utf-8' }));
     const link = document.createElement('a');
-    const baseName = target ? target.name.replace(/\.[^/.]+$/, '') : 'metrics-report';
+    const baseName = item.file.name.replace(/\.[^/.]+$/, '');
     link.href = url;
     link.download = `potholeai-results-${baseName}.txt`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
-  const hasNext = activeIndex < queue.length - 1;
+  const hasNext = activeIndex >= 0 && activeIndex < queue.length - 1;
   const hasPrev = activeIndex > 0;
   const handleActive = isHandleHovered || isDraggingSlider;
-
-  const isScannedActive = activeItem?.status === 'scanned';
-  const activeMetrics = activeItem?.metrics ?? DEFAULT_METRICS;
-  const currentSummaryCard = SUMMARY_CARDS[summaryIndex]!;
-
-  const taskStepsList: TaskStep[] = [
-    { id: 'map50', label: 'mAP50', meta: activeMetrics.map50 },
-    { id: 'precision', label: 'Precision', meta: activeMetrics.precision },
-    { id: 'recall', label: 'Recall', meta: activeMetrics.recall },
-    { id: 'f1', label: 'F1-Score', meta: activeMetrics.f1 },
+  const result = completedScan?.kind === 'image' ? completedScan.result : undefined;
+  const videoScan = completedScan?.kind === 'video' ? completedScan : undefined;
+  const isVideo = activeItem?.type === 'video';
+  const frames = videoScan?.result.frames;
+  const hitFrames = frames?.filter(({ detections }) => detections.length).length;
+  const scanConfidence = completedScan?.confidence.toFixed(2);
+  const imageDimensions = result ? `${result.width} × ${result.height}` : undefined;
+  const topConfidence = result?.detections.length
+    ? formatConfidence(Math.max(...result.detections.map(({ confidence }) => confidence)))
+    : undefined;
+  const progress = activeScan?.status === 'scanning' ? activeScan.progress : undefined;
+  const videoProgress = progress?.processed ? `${progress.processed} / ${progress.total} sampled frames` : 'Preparing video…';
+  const taskStepsList: TaskStep[] = isVideo ? [
+    { id: 'scan', label: 'Scan video' },
+    { id: 'frames', label: 'Sampled frames', meta: frames?.length.toString() },
+    { id: 'detections', label: 'Frames with potholes', meta: hitFrames?.toString() },
+    { id: 'confidence', label: 'Confidence threshold', meta: scanConfidence },
+  ] : [
+    { id: 'scan', label: 'Scan image' },
+    { id: 'detections', label: 'Potholes detected', meta: result?.count.toString() },
+    { id: 'confidence', label: 'Confidence threshold', meta: scanConfidence },
+    { id: 'dimensions', label: 'Image dimensions', meta: imageDimensions },
   ];
-
-  const effectiveTaskStep = !activeItem
-    ? -1
-    : activeItem.status === 'scanned'
-      ? 4
-      : metricStepIndex;
+  const summaryCards = isVideo ? [
+    { id: 'frames', heading: 'Frames With Potholes', statement: frames ? `${hitFrames} of ${frames.length} sampled frames had detections.` : 'Scan a video to see which frames have potholes.' },
+    { id: 'sampling', heading: 'Frame Sampling', statement: videoScan ? `Scanned every ${videoScan.frameSkip + 1} frame(s).` : 'Set Frame Skip in Settings.' },
+    { id: 'threshold', heading: 'Confidence Threshold', statement: scanConfidence ? `${scanConfidence} used for this scan.` : 'Set the minimum confidence in Settings.' },
+    { id: 'duration', heading: 'Video Duration', statement: videoScan ? `${videoScan.result.duration.toFixed(2)} seconds.` : 'Scan a video to see its duration.' },
+  ] : [
+    { id: 'detections', heading: 'Potholes Detected', statement: result ? `${result.count} detected in this image.` : 'Scan an image to see the detection count.' },
+    { id: 'confidence', heading: 'Top Confidence', statement: topConfidence ?? 'No detections to report.' },
+    { id: 'threshold', heading: 'Confidence Threshold', statement: scanConfidence ? `${scanConfidence} used for this scan.` : 'Set the minimum confidence in Settings.' },
+    { id: 'dimensions', heading: 'Image Dimensions', statement: imageDimensions ? `${imageDimensions} pixels.` : 'Scan an image to see its dimensions.' },
+  ];
+  const currentSummaryCard = summaryCards[summaryIndex];
+  const scanFailed = activeScan?.status === 'error';
+  const canRescan = scanFailed || activeScan?.status === 'pending'
+    || (completedScan !== null && !matchesSettings(completedScan, confidenceThreshold, frameSkip));
+  const previewNotice = scanFailed ? 'Scan failed'
+    : hitFrames === 0 ? 'No detections in sampled frames'
+    : result?.count === 0 ? 'No potholes detected'
+    : null;
 
   /**
    * Shared Settings, Results, and Summary Accordions + Outline Download Results Button
@@ -561,7 +658,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                   {/* Slider 2: Frame Skip */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <Label>Frame Skip</Label>
+                      <Label title="Number of frames skipped between video samples">Frame Skip</Label>
                       <motion.span
                         key={frameSkip}
                         initial={{ opacity: 0.55, y: -2 }}
@@ -619,9 +716,26 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                 <div className="pt-1.5 pb-2">
                   <TaskSteps
                     steps={taskStepsList}
-                    current={effectiveTaskStep}
-                    label="Detection metrics progress"
+                    current={completedScan ? taskStepsList.length : scanFailed || activeScan?.status === 'scanning' ? 0 : -1}
+                    failed={scanFailed}
+                    label={isVideo ? 'Video scan progress' : 'Image scan progress'}
                   />
+                  {isVideo && activeScan?.status === 'scanning' && (
+                    <p className="mt-1 px-1 text-[13px] text-[#6a7282]">{videoProgress}</p>
+                  )}
+                  {activeScan?.status === 'error' && (
+                    <p role="alert" className="mt-1 px-1 text-[13px] text-[#6a7282]">
+                      {activeScan.message}
+                    </p>
+                  )}
+                  {canRescan && activeItem && mode === 'upload' && (
+                    <OriginButton
+                      onClick={() => void scanItem(activeItem)}
+                      className="mt-2 h-[42px] sm:h-9 px-3.5 rounded-[10px] text-[13px] font-medium"
+                    >
+                      {scanFailed ? 'Retry scan' : completedScan ? (isVideo ? 'Scan with new settings' : 'Scan with new threshold') : (isVideo ? 'Scan video' : 'Scan image')}
+                    </OriginButton>
+                  )}
                 </div>
               </motion.div>
             )}
@@ -679,7 +793,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                     {/* Bottom Segmented Indicator Lines + Accessible Backward/Forward Arrows */}
                     <div className="mt-5 flex items-center justify-between gap-3">
                       <div className="grid grid-cols-4 gap-1.5 flex-1">
-                        {SUMMARY_CARDS.map((card, cIdx) => {
+                        {summaryCards.map((card, cIdx) => {
                           const active = cIdx === summaryIndex;
                           return (
                             <button
@@ -710,7 +824,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                           aria-label="Previous summary card"
                           onClick={() =>
                             setSummaryIndex((prev) =>
-                              prev > 0 ? prev - 1 : SUMMARY_CARDS.length - 1
+                              prev > 0 ? prev - 1 : summaryCards.length - 1
                             )
                           }
                           className="w-9 h-9 sm:w-8 sm:h-8 p-0 rounded-[9px]"
@@ -722,7 +836,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                           aria-label="Next summary card"
                           onClick={() =>
                             setSummaryIndex((prev) =>
-                              prev < SUMMARY_CARDS.length - 1 ? prev + 1 : 0
+                              prev < summaryCards.length - 1 ? prev + 1 : 0
                             )
                           }
                           className="w-9 h-9 sm:w-8 sm:h-8 p-0 rounded-[9px]"
@@ -743,8 +857,8 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
       <div className="mt-5 pt-4 border-t border-[#e5e7eb] flex justify-end">
         <OriginButton
           variant="default"
-          disabled={!isScannedActive}
-          onClick={() => handleDownloadResult(activeItem)}
+          disabled={!completedScan}
+          onClick={() => activeItem && handleDownloadResult(activeItem)}
           className="w-full h-[44px] sm:h-10 px-4 rounded-[12px] text-[14px] sm:text-[13px] font-medium"
           contentClassName="gap-2"
         >
@@ -767,7 +881,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
           transition={{ duration: 0.25, ease: 'easeOut' }}
           className="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-black/70 backdrop-blur-[4px] overflow-y-auto"
           onClick={(e) => {
-            if (e.target === e.currentTarget) onClose();
+            if (e.target === e.currentTarget) closeScanner();
           }}
         >
           {/* Side-by-Side Wrapper: Main Scanner Modal on Left + Settings/Results/Summary Panel on Right */}
@@ -807,7 +921,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
 
                     <button
                       type="button"
-                      onClick={onClose}
+                      onClick={closeScanner}
                       aria-label="Close scanner"
                       className="flex w-[42px] h-[42px] items-center justify-center rounded-[12px] border border-[#e5e7eb] bg-white text-[#111111] hover:bg-[#f3f4f6] cursor-pointer transition-colors shrink-0"
                     >
@@ -834,7 +948,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
 
                   <button
                     type="button"
-                    onClick={onClose}
+                    onClick={closeScanner}
                     aria-label="Close scanner"
                     className="flex w-[42px] h-[42px] sm:w-9 sm:h-9 items-center justify-center rounded-[10px] border-0 bg-transparent text-[#6a7282] hover:bg-[#f3f4f6] hover:text-black cursor-pointer transition-colors shrink-0"
                   >
@@ -846,7 +960,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                 <Input
                   type="file"
                   multiple
-                  accept="image/*,video/*"
+                  accept="image/*,video/mp4,video/webm,.mp4,.webm"
                   className="hidden"
                   ref={fileInputRef}
                   onChange={(e) => {
@@ -860,7 +974,10 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                   <div className="inline-flex p-1 rounded-[12px] bg-[#f3f4f6] border border-[#e5e7eb]">
                     <button
                       type="button"
-                      onClick={() => setMode('upload')}
+                      onClick={() => {
+                        setMode('upload');
+                        if (mode === 'camera' && activeItem?.scan.status === 'pending') selectItem(activeItem);
+                      }}
                       className={cn(
                         'flex items-center gap-1.5 h-[38px] sm:h-8 px-3.5 sm:px-3 rounded-[9px] text-[13px] font-medium cursor-pointer transition-all border-0',
                         mode === 'upload'
@@ -874,7 +991,10 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
 
                     <button
                       type="button"
-                      onClick={() => setMode('camera')}
+                      onClick={() => {
+                        cancelScan();
+                        setMode('camera');
+                      }}
                       className={cn(
                         'flex items-center gap-1.5 h-[38px] sm:h-8 px-3.5 sm:px-3 rounded-[9px] text-[13px] font-medium cursor-pointer transition-all border-0',
                         mode === 'camera'
@@ -903,15 +1023,19 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                 <div className="mt-4">
                   {mode === 'camera' ? (
                     <div className="relative w-full aspect-[16/10] rounded-[16px] overflow-hidden bg-[#0a0a0a] border border-[#e5e7eb] flex items-center justify-center select-none">
-                      {cameraActive && (
-                        <video
-                          ref={videoRef}
-                          autoPlay
-                          playsInline
-                          muted
-                          className="w-full h-full object-cover"
-                        />
-                      )}
+                      <video
+                        ref={videoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        hidden={!cameraActive}
+                        onLoadedData={(event) => {
+                          if (streamRef.current && event.currentTarget.srcObject === streamRef.current) {
+                            setCameraActive(true);
+                          }
+                        }}
+                        className="w-full h-full object-cover"
+                      />
 
                       {!cameraActive && !cameraError && (
                         <SpinningCircle message="Starting camera..." />
@@ -975,15 +1099,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                       )}
                     >
                       {activeItem.type === 'video' ? (
-                        <video
-                          key={activeItem.url}
-                          src={activeItem.url}
-                          controls={activeItem.status === 'scanned'}
-                          autoPlay
-                          loop
-                          muted
-                          className="w-full h-full object-contain bg-black"
-                        />
+                        <VideoPreview key={activeItem.url} url={activeItem.url} result={videoScan?.result} />
                       ) : showBeforeAfterView ? (
                         <div className="relative w-full h-full overflow-hidden">
                           {/* AFTER Layer */}
@@ -995,29 +1111,11 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                           >
                             <img
                               src={activeItem.url}
-                              alt={`${activeItem.name} after scan`}
+                              alt={`${activeItem.file.name} after scan`}
                               draggable={false}
                               className="w-full h-full object-cover pointer-events-none"
                             />
-                            {activeItem.boxes.map((box, bIdx) => (
-                              <div
-                                key={bIdx}
-                                className="absolute border-2 border-[#ef4444] bg-[#ef4444]/18 rounded-[6px] pointer-events-none"
-                                style={{
-                                  left: box.left,
-                                  top: box.top,
-                                  width: box.width,
-                                  height: box.height,
-                                }}
-                              >
-                                <span
-                                  className="absolute -top-5 left-0 bg-[#ef4444] text-white text-[10px] font-bold px-1.5 py-0.5 rounded-t whitespace-nowrap"
-                                  style={{ fontFamily: 'var(--font-geist-mono)' }}
-                                >
-                                  Pothole {box.confidence}
-                                </span>
-                              </div>
-                            ))}
+                            {result && <DetectionOverlay result={result} comparison />}
                           </div>
 
                           {/* BEFORE Layer */}
@@ -1029,7 +1127,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                           >
                             <img
                               src={activeItem.url}
-                              alt={`${activeItem.name} before scan`}
+                              alt={`${activeItem.file.name} before scan`}
                               draggable={false}
                               className="w-full h-full object-cover pointer-events-none"
                             />
@@ -1072,31 +1170,12 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                           <img
                             key={activeItem.url}
                             src={activeItem.url}
-                            alt={activeItem.name}
+                            alt={activeItem.file.name}
                             draggable={false}
                             className="w-full h-full object-cover"
                           />
 
-                          {activeItem.status === 'scanned' &&
-                            activeItem.boxes.map((box, bIdx) => (
-                              <div
-                                key={bIdx}
-                                className="absolute border-2 border-[#ef4444] bg-[#ef4444]/15 rounded-[6px] pointer-events-none"
-                                style={{
-                                  left: box.left,
-                                  top: box.top,
-                                  width: box.width,
-                                  height: box.height,
-                                }}
-                              >
-                                <span
-                                  className="absolute -top-5 left-0 bg-[#ef4444] text-white text-[10px] font-bold px-1.5 py-0.5 rounded-t whitespace-nowrap"
-                                  style={{ fontFamily: 'var(--font-geist-mono)' }}
-                                >
-                                  Pothole {box.confidence}
-                                </span>
-                              </div>
-                            ))}
+                          {result && <DetectionOverlay result={result} />}
                         </>
                       )}
 
@@ -1116,11 +1195,19 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                         </div>
                       )}
 
+                      {previewNotice && !showBeforeAfterView && (
+                        <div role="status" className="absolute top-3 right-3 z-20 px-3 py-1 rounded-full bg-white/90 backdrop-blur-md text-black text-[11px] font-semibold shadow-xs pointer-events-none">
+                          {previewNotice}
+                        </div>
+                      )}
+
                       {/* Gemini-Style 21st.dev GlyphBackground Overlay ONLY while Scanning */}
                       <AnimatePresence>
-                        {activeItem.status === 'scanning' && (
+                        {activeScan?.status === 'scanning' && (
                           <motion.div
                             key="glyph-scan-overlay"
+                            role="status"
+                            aria-label={isVideo ? 'Scanning video' : 'Scanning image'}
                             initial={{ opacity: 0 }}
                             animate={{ opacity: 1 }}
                             exit={{ opacity: 0 }}
@@ -1134,6 +1221,17 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                               fontSize={11}
                               className="w-full h-full"
                             />
+                            {isVideo && (
+                              <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
+                                <span className="rounded-full bg-white/90 px-3 py-1 text-[11px] font-semibold text-black">
+                                  {videoProgress}
+                                </span>
+                                <OriginButton variant="default" onClick={cancelScan}
+                                  className="h-9 px-3.5 rounded-[10px] text-[13px] font-medium">
+                                  Cancel scan
+                                </OriginButton>
+                              </div>
+                            )}
                           </motion.div>
                         )}
                       </AnimatePresence>
@@ -1159,7 +1257,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                           Click to select files
                         </p>
                         <p className="text-[12px] text-[#6a7282] mt-0.5">
-                          or drag and drop road photos or videos here
+                          {uploadError ?? 'or drag and drop road photos or videos here'}
                         </p>
                       </div>
                     </div>
@@ -1241,7 +1339,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                                 {item.type === 'image' ? (
                                   <img
                                     src={item.url}
-                                    alt={item.name}
+                                    alt={item.file.name}
                                     className="w-full h-full object-cover"
                                   />
                                 ) : (
@@ -1251,20 +1349,20 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
 
                               <div className="flex flex-col min-w-0">
                                 <span className="text-[13px] font-medium text-[#111111] truncate max-w-[165px] sm:max-w-[310px]">
-                                  {item.name}
+                                  {item.file.name}
                                 </span>
                                 <span className="text-[11px] text-[#6a7282] mt-0.5">
-                                  {item.sizeLabel}
+                                  {formatFileSize(item.file.size)}
                                 </span>
                               </div>
                             </div>
 
                             <div className="flex items-center gap-1 shrink-0">
-                              {item.status === 'scanned' && (
+                              {item.scan.status === 'scanned' && (
                                 <button
                                   type="button"
                                   title="Download result"
-                                  aria-label={`Download result for ${item.name}`}
+                                  aria-label={`Download result for ${item.file.name}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     handleDownloadResult(item);
@@ -1276,8 +1374,8 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                               )}
                               <button
                                 type="button"
-                                aria-label={`Remove ${item.name}`}
-                                onClick={(e) => handleRemoveItem(item.id, e)}
+                                aria-label={`Remove ${item.file.name}`}
+                                onClick={(e) => handleRemoveItem(item, e)}
                                 className="flex w-[38px] h-[38px] sm:w-8 sm:h-8 items-center justify-center rounded-lg border-0 bg-transparent text-[#6a7282] hover:bg-[#f3f4f6] hover:text-black cursor-pointer transition-colors"
                               >
                                 <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
