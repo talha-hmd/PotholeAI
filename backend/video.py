@@ -6,27 +6,32 @@ import struct
 from asyncio import get_running_loop
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from math import ceil
 from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 
 import av
 import numpy as np
 from anyio import CancelScope, to_thread
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
+from pydantic import Field
 
 from .inference import load_model, predict
 
 MAX_VIDEO_BYTES = 25 * 1024 * 1024
-MAX_DURATION = 10
+MAX_DURATION = 60
 MAX_SIDE = 1920
 MAX_PIXELS = 1920 * 1080
 MAX_FPS = 60
+MAX_FRAMES = MAX_DURATION * MAX_FPS
 MAX_SAMPLES = 60
+AUTO_SAMPLES = 30
 VIDEO_TIMEOUT_SECONDS = 90
+FrameSkip = Annotated[int, Field(ge=0, le=10)] | Literal["auto"]
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -45,6 +50,7 @@ class VideoInfo:
     height: int
     duration: float
     rotation: int
+    frame_interval: int
     samples: list[tuple[int, float]]
 
 
@@ -84,17 +90,18 @@ def validate_size(width: int, height: int) -> None:
         raise VideoError(413, "Video resolution exceeds the 1080p pixel limit.")
 
 
-def inspect_video(path: Path, format_name: str, stride: int) -> VideoInfo:
+def inspect_video(path: Path, format_name: str, frame_skip: FrameSkip) -> VideoInfo:
+    stride = None if frame_skip == "auto" else frame_skip + 1
     with open_video(path, format_name) as container:
         stream = decoder(container)
         width, height = stream.width, stream.height
         validate_size(width, height)
         declared_duration = (container.duration or 0) / av.time_base
         if declared_duration > MAX_DURATION:
-            raise VideoError(413, "Trim the video to 10 seconds or less.")
+            raise VideoError(413, f"Trim the video to {MAX_DURATION} seconds or less.")
         rate = float(stream.average_rate or 0)
-        if rate > MAX_FPS or stream.frames > MAX_DURATION * MAX_FPS:
-            raise VideoError(413, "Video exceeds the 60 fps or 600-frame limit.")
+        if rate > MAX_FPS or stream.frames > MAX_FRAMES:
+            raise VideoError(413, f"Video exceeds the {MAX_FPS} fps or {MAX_FRAMES:,}-frame limit.")
 
         origin = None if container.start_time is None else container.start_time / av.time_base
         rotation = 0
@@ -109,8 +116,8 @@ def inspect_video(path: Path, format_name: str, stride: int) -> VideoInfo:
             timestamp = max(0.0, frame.time - origin)
             if timestamp <= last_time:
                 raise VideoError(422, "The video has invalid playback timestamps.")
-            if index >= MAX_DURATION * MAX_FPS or timestamp >= MAX_DURATION:
-                raise VideoError(413, "Video exceeds the 10-second or 600-frame limit.")
+            if index >= MAX_FRAMES or timestamp >= MAX_DURATION:
+                raise VideoError(413, f"Video exceeds the {MAX_DURATION}-second or {MAX_FRAMES:,}-frame limit.")
             if index == 0:
                 rotation = frame.rotation % 360
                 matrix = frame.side_data.get("DISPLAYMATRIX")
@@ -120,9 +127,9 @@ def inspect_video(path: Path, format_name: str, stride: int) -> VideoInfo:
                         raise VideoError(422, "Mirrored video orientation is unsupported. Export the clip again.")
                 if rotation % 90:
                     raise VideoError(422, "The video uses an unsupported display rotation.")
-            if index % stride == 0:
-                if len(samples) >= MAX_SAMPLES:
-                    raise VideoError(413, "Use a shorter clip or increase Frame Skip (60 sampled frames maximum).")
+            if stride is None or index % stride == 0:
+                if stride is not None and len(samples) >= MAX_SAMPLES:
+                    raise VideoError(413, f"Use Auto sampling, a shorter clip, or a higher Frame Skip ({MAX_SAMPLES} sampled frames maximum).")
                 samples.append((index, timestamp))
             frame_duration = float(frame.duration * frame.time_base) if frame.duration and frame.time_base else 0
             last_time = timestamp
@@ -131,22 +138,31 @@ def inspect_video(path: Path, format_name: str, stride: int) -> VideoInfo:
             raise VideoError(422, "The upload contains no decodable video frames.")
         duration = max(declared_duration, last_time + (frame_duration or (1 / rate if rate else 0)))
         if duration > MAX_DURATION + 0.000001:
-            raise VideoError(413, "Trim the video to 10 seconds or less.")
+            raise VideoError(413, f"Trim the video to {MAX_DURATION} seconds or less.")
         if duration <= 0 or (index + 1) > MAX_FPS * duration + 1:
             raise VideoError(422, "The video has invalid timing or exceeds 60 fps.")
         if rotation % 180:
             width, height = height, width
-        return VideoInfo(width, height, duration, rotation, samples)
+        if stride is None:
+            # Use the decoded frame count and retain timestamps, not pixel data.
+            # Reserve room for the final frame so samples cover the full clip.
+            stride = max(1, ceil((len(samples) - 1) / (AUTO_SAMPLES - 1)))
+            last_sample = samples[-1]
+            samples = samples[::stride]
+            if samples[-1] != last_sample:
+                samples.append(last_sample)
+        return VideoInfo(width, height, duration, rotation, stride, samples)
 
 
 def video_worker(
-    sender: Connection, path: Path, format_name: str, model_path: Path, confidence: float, frame_skip: int
+    sender: Connection, path: Path, format_name: str, model_path: Path, confidence: float, frame_skip: FrameSkip
 ) -> None:
     with sender:
         try:
-            info = inspect_video(path, format_name, frame_skip + 1)
+            info = inspect_video(path, format_name, frame_skip)
             total = len(info.samples)
-            sender.send({"type": "progress", "processed": 0, "total": total})
+            progress = {"type": "progress", "total": total, "frame_interval": info.frame_interval}
+            sender.send({**progress, "processed": 0})
             model = load_model(model_path)
             frames = []
             with open_video(path, format_name) as container:
@@ -163,7 +179,7 @@ def video_worker(
                         "timestamp": timestamp,
                         "detections": [detection.model_dump(mode="json") for detection in result.detections],
                     })
-                    sender.send({"type": "progress", "processed": len(frames), "total": total})
+                    sender.send({**progress, "processed": len(frames)})
                     if len(frames) == total:
                         break
             if len(frames) != total:
@@ -172,6 +188,7 @@ def video_worker(
                 "width": info.width,
                 "height": info.height,
                 "duration": info.duration,
+                "frame_interval": info.frame_interval,
                 "frames": frames,
             }})
         except VideoError as error:
@@ -198,7 +215,7 @@ class VideoJob:
         self.deadline = 0.0
         self.finished = False
 
-    def start(self, format_name: str, model_path: Path, confidence: float, frame_skip: int):
+    def start(self, format_name: str, model_path: Path, confidence: float, frame_skip: FrameSkip):
         self.process = process_context.Process(
             target=video_worker,
             args=(self.sender, self.path, format_name, model_path, confidence, frame_skip),
@@ -292,7 +309,7 @@ async def detect_video(
     job: Annotated[VideoJob, Depends(video_job)],
     file: Annotated[UploadFile, File(description="One MP4 or WebM video")],
     confidence: Annotated[float, Form(ge=0, le=1)] = 0.45,
-    frame_skip: Annotated[int, Form(ge=0, le=10)] = 2,
+    frame_skip: Annotated[FrameSkip, Form()] = 2,
 ):
     if request.app.state.model is None:
         raise HTTPException(503, "Model is not ready.")

@@ -255,9 +255,9 @@ Use JPEG, PNG, or WebP up to **10 MiB** and **20 megapixels**. For animated imag
 | --- | --- |
 | Container type | MP4 or WebM with one supported video track. The file must also decode correctly. |
 | File size | Up to **25 MiB**. |
-| Duration and frame rate | Up to **10 seconds** and **60 fps**, with a maximum of **600 decoded frames**. |
+| Duration and frame rate | Up to **60 seconds** and **60 fps**, with a maximum of **3,600 decoded frames**. |
 | Resolution | Longest side up to **1,920 pixels**, with at most **2,073,600 pixels** in each frame. That fits 1920 × 1080 landscape or portrait. |
-| Sampled frames | Up to **60** per scan after applying Frame Skip. |
+| Sampled frames | Up to **30** in Auto or **60** in Manual. |
 | Processing timeout | The backend gives the video worker **90 seconds** after staging the upload. The scanner’s video request timeout is **120 seconds**. |
 
 Use the inline player to see the overlays. The current player has no overlay in native video fullscreen. Mirrored video orientation is unsupported.
@@ -265,10 +265,10 @@ Use the inline player to see the overlays. The current player has no overlay in 
 ### 9.4 Adjust settings and review results
 
 - **Confidence Threshold.** The default is `0.45`. Increasing it keeps only higher-confidence detections. The website slider ranges from `0.10` to `0.95`. After a change, use **Scan with new threshold** for a photo or **Scan with new settings** for a video to apply it to a completed scan.
-- **Frame Skip.** This applies to videos. At the default of `2`, the scanner processes frames 0, 3, 6, and so on. A setting of `0` processes every frame, subject to the sample cap. A 10-second, 30 fps clip contains about 300 frames. Frame Skip `4` samples one in five frames, or 60 samples. Shorten the clip or increase Frame Skip when the sample limit is exceeded.
+- **Frame Sampling.** New videos use **Auto (Recommended)**. The backend validates the video, then reports the interval and sample count in Settings. Auto uses the decoded frame count and always includes the first and last frames. Select **Manual** to use Frame Skip. A setting of `2` processes frames 0, 3, 6, and so on. A setting of `0` processes every frame, up to the manual sample limit. If Manual exceeds the limit, switch to Auto, shorten the clip, or increase Frame Skip.
 - **Before/After.** Select a scanned image, toggle **Before/After**, and drag the divider to compare the original with the view that has boxes. Video uses its inline overlays.
 - **Results and Summary.** **Results** shows progress and scan details. **Summary** shows the image count, top confidence, threshold, and dimensions, or video sampling details. On a narrow screen, use **View Results & Settings** to reach the panel and **Back to Scanner** to return.
-- **Download Results.** When a scan finishes, click **Download Results** or the download icon next to the file. Chrome saves a `.txt` report to its configured download folder or prompts for a location. Image reports include boxes and scores. Video reports list results by timestamp.
+- **Download Results.** When a scan finishes, click **Download Results** or the download icon next to the file. Chrome saves a `.txt` report to its configured download folder or prompts for a location. Image reports include boxes and scores. Video reports list results by timestamp and include the same counts as Results. A pothole can contribute a detection in multiple frames.
 
 ## 10. How the system works
 
@@ -280,7 +280,7 @@ flowchart LR
     API -->|Image results or video progress and results| Browser
 ```
 
-1. The browser keeps previews locally and sends the selected media with the confidence setting. For video, it also sends Frame Skip.
+1. The browser keeps previews locally and sends the selected media with the confidence setting. For video, it also sends Auto or the Manual Frame Skip value.
 2. FastAPI checks the upload and starts the appropriate scan. The image model is loaded when the API starts. A video job runs in a separate process with a copy of the model.
 3. YOLO26m analyzes images or sampled frames with an inference size of 800 pixels. The API returns box coordinates in the original media’s pixel space, accounting for supported orientation.
 4. React scales the boxes to the preview. For video, it reads progress and frame results as newline-delimited JSON, meaning one message per line, and uses timestamps to display the boxes during playback.
@@ -356,9 +356,10 @@ curl.exe -i -X OPTIONS -H 'Origin: http://127.0.0.1:5173' -H 'Access-Control-Req
 | Symptom | What to do |
 | --- | --- |
 | Image or video cannot be decoded | Try the bundled road WebP first. For your own media, export a fresh JPEG, PNG, WebP, MP4, or WebM. Renaming an extension preserves the original file format, so use the export option in your editing tool. Check the size and video limits in [step 9](#9-use-the-website). |
-| `60 sampled frames maximum` | Shorten the video or increase **Frame Skip**, then choose **Scan video**, **Retry scan**, or **Scan with new settings** as shown by the scanner. For a 10-second clip at 30 fps, start at Frame Skip `4`. |
+| Video Auto mode returns HTTP 422 | In the browser’s Network tab, open the `/api/detect-video` response. If it identifies `frame_skip` and says `auto` must be an integer, restart FastAPI from the updated checkout using [step 8](#8-run-the-complete-project). Health can still report ready while an older API is running. |
+| `60 sampled frames maximum` | Select **Auto**, shorten the video, or increase the Manual **Frame Skip** value and rescan. |
 | Slow scan or timeout | Try the bundled image at the default threshold. Video requires decoding and a separate model load, so start with a short clip at lower resolution and a higher Frame Skip. The scanner waits up to 60 seconds for an image request and 120 seconds for video. The backend’s video worker has its own 90-second limit. |
-| `429` or another scan is in progress | Wait for the running scan or cancel it. Follow the retry time shown in the message when the rate limit is reached. A single worker can handle one image or camera scan and one video scan at the same time. |
+| `429` or another scan is in progress | Wait for the running scan or cancel it. If the next request immediately returns `429` after cancellation, allow a moment for cleanup and retry. Follow the retry time shown when the rate limit is reached. A single worker can handle one image or camera scan and one video scan at the same time. |
 | Camera unavailable or permission denied | Use the local Chrome address from step 8. Check the camera option in Chrome’s site permissions, Windows camera access for desktop apps, and whether another app is using the camera. An uploaded image is an alternative way to verify detection. |
 
 ## 12. Final verification checklist
@@ -370,7 +371,7 @@ curl.exe -i -X OPTIONS -H 'Origin: http://127.0.0.1:5173' -H 'Access-Control-Req
 - [ ] **Camera → Take photo** adds a captured still and produces a scan result.
 - [ ] An MP4 or WebM under the limits scans. Progress appears, and boxes follow the video as you play or seek.
 - [ ] Increasing **Confidence Threshold** and rescanning filters out lower-confidence predictions.
-- [ ] Changing **Frame Skip** and rescanning a video changes the sampled frame count.
+- [ ] Switching to **Manual**, changing **Frame Skip**, and rescanning a video updates the sampled frame count.
 - [ ] **Before/After** works on a scanned image. **Results** and **Summary** reflect that scan.
 - [ ] **Download Results** produces a readable `.txt` report. On a narrow Chrome window, **View Results & Settings** lets you open the same panel.
 
