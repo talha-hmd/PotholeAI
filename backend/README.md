@@ -41,11 +41,14 @@ for the container and trusted proxy settings.
   format. Box coordinates and dimensions refer to the original image pixels
   after applying any EXIF orientation.
 - `POST /api/detect-video` accepts multipart `file` (MP4 or WebM),
-  `confidence` (0 to 1, default 0.45), and `frame_skip` (0 to 10, default 2).
-  Frame Skip 2 processes frames 0, 3, 6, and so on. The response is
+  `confidence` (0 to 1, default 0.45), and `frame_skip` (`auto` or 0 to 10,
+  default 2 for API callers that omit it). Frame Skip 2 processes frames 0, 3,
+  6, and so on. Auto samples up to 30 frames using the actual decoded frame
+  count and includes the first and final frames. The response is
   `application/x-ndjson` with one JSON object per line. Progress objects have
-  `type: "progress"`, `processed`, and `total`. The terminal object is
-  `{"type":"result","result":{"width":…,"height":…,"duration":…,"frames":[…]}}`.
+  `type: "progress"`, `processed`, `total`, and `frame_interval` (the stride
+  in decoded frames). The terminal result has `width`, `height`, `duration`,
+  `frame_interval`, and `frames`. Auto may use a shorter interval for the last sample.
   Each frame has a `timestamp` in playback seconds and `detections` in the
   same format as the image API. Video coordinates use the original video
   pixels after display rotation. Validation failures return an HTTP error.
@@ -61,9 +64,10 @@ curl.exe http://127.0.0.1:8000/health
 curl.exe -F "file=@public/assets/many-potholes-on-road.webp" -F "confidence=0.45" http://127.0.0.1:8000/api/detect
 ```
 
-Video limits are **25 MiB, 10 seconds, 60 fps, 600 decoded frames, 60 sampled
-frames, and up to 1920 × 1080 pixels** in landscape or portrait. Shorten a
-clip or increase Frame Skip if its sample count is too high. Run a single
+Video limits are **25 MiB, 60 seconds, 60 fps, 3,600 decoded frames, and up to
+1920 × 1080 pixels** in landscape or portrait. The sample limit is **30 in
+Auto or 60 in Manual**. Choose Auto, shorten the clip, or increase Manual Frame
+Skip if its sample count is too high. Run a single
 API worker to enforce the one-video-at-a-time limit for the service. The video
 processor loads its own CPU copy of the model and is stopped on disconnect
 or after the **90-second** processing deadline. Uploaded files are temporary.

@@ -29,6 +29,7 @@ import { cn } from '@/lib/utils';
 import {
   detectImage, detectVideo,
   type Detection, type DetectionResult, type VideoDetectionResult, type VideoFrameResult, type VideoProgress,
+  type VideoSampling,
 } from '@/lib/scannerApi';
 
 interface ScannerModalProps {
@@ -38,17 +39,29 @@ interface ScannerModalProps {
 
 type CompletedScan = { status: 'scanned'; confidence: number } & (
   | { kind: 'image'; result: DetectionResult }
-  | { kind: 'video'; result: VideoDetectionResult; frameSkip: number }
+  | { kind: 'video'; result: VideoDetectionResult; sampling: VideoSampling }
 );
 
 type ScanState =
   | { status: 'pending' }
-  | { status: 'scanning'; progress?: VideoProgress }
+  | { status: 'scanning'; progress?: VideoProgress; sampling?: VideoSampling }
   | CompletedScan
   | { status: 'error'; message: string };
 
-function matchesSettings(scan: CompletedScan, confidence: number, frameSkip: number) {
-  return scan.confidence === confidence && (scan.kind === 'image' || scan.frameSkip === frameSkip);
+function matchesSettings(scan: CompletedScan, confidence: number, sampling: VideoSampling) {
+  return scan.confidence === confidence && (scan.kind === 'image' || scan.sampling === sampling);
+}
+
+function videoStats({ frames }: VideoDetectionResult) {
+  let hitFrames = 0;
+  let totalDetections = 0;
+  let maxDetections = 0;
+  for (const { detections } of frames) {
+    if (detections.length > 0) hitFrames++;
+    totalDetections += detections.length;
+    maxDetections = Math.max(maxDetections, detections.length);
+  }
+  return { sampledFrames: frames.length, hitFrames, totalDetections, maxDetections };
 }
 
 interface QueuedMediaItem {
@@ -56,6 +69,7 @@ interface QueuedMediaItem {
   file: File;
   url: string;
   type: 'image' | 'video';
+  samplingMode?: 'auto' | 'manual';
   scan: ScanState;
 }
 
@@ -261,10 +275,11 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
     try {
       let scan: CompletedScan;
       if (item.type === 'video') {
-        const result = await detectVideo(item.file, confidenceThreshold, frameSkip, controller.signal, (progress) => {
-          if (currentScanRef.current === request) updateScan(item.id, { status: 'scanning', progress });
+        const sampling = item.samplingMode === 'manual' ? frameSkip : 'auto';
+        const result = await detectVideo(item.file, confidenceThreshold, sampling, controller.signal, (progress) => {
+          if (currentScanRef.current === request) updateScan(item.id, { status: 'scanning', progress, sampling });
         });
-        scan = { status: 'scanned', kind: 'video', result, confidence: confidenceThreshold, frameSkip };
+        scan = { status: 'scanned', kind: 'video', result, confidence: confidenceThreshold, sampling };
       } else {
         const result = await detectImage(item.file, confidenceThreshold, controller.signal);
         scan = { status: 'scanned', kind: 'image', result, confidence: confidenceThreshold };
@@ -289,7 +304,8 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
   const selectItem = useCallback((item: QueuedMediaItem) => {
     setActiveId(item.id);
     setSliderPos(50);
-    if (item.scan.status === 'scanned' && matchesSettings(item.scan, confidenceThreshold, frameSkip)) {
+    const sampling = item.samplingMode === 'manual' ? frameSkip : 'auto';
+    if (item.scan.status === 'scanned' && matchesSettings(item.scan, confidenceThreshold, sampling)) {
       cancelScan();
     } else {
       void scanItem(item);
@@ -504,26 +520,36 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
     const dimensions = `${scan.result.width} × ${scan.result.height}`;
     const formatDetection = ({ class_name, confidence, bbox }: Detection) =>
       `${class_name} ${formatConfidence(confidence)} [${bbox.map((value) => value.toFixed(2)).join(', ')}]`;
-    const details = scan.kind === 'video' ? [
-      `Video Dimensions:     ${dimensions}`,
-      `Duration:              ${scan.result.duration.toFixed(3)} seconds`,
-      `Frame Skip:            ${scan.frameSkip}`,
-      `Sampled Frames:        ${scan.result.frames.length}`,
-      `Frames With Potholes:  ${scan.result.frames.filter(({ detections }) => detections.length).length}`,
-      '----------------------------------------------------',
-      'PER-FRAME DETECTIONS (x1, y1, x2, y2 in original video pixels)',
-      ...scan.result.frames.flatMap(({ timestamp, detections }) => [
-        `${timestamp.toFixed(3)}s — ${detections.length} detections`,
-        ...detections.map(formatDetection),
-      ]),
-    ] : [
-      `Image Dimensions:     ${dimensions}`,
-      `Detected Potholes:    ${scan.result.count}`,
-      '----------------------------------------------------',
-      'DETECTIONS (x1, y1, x2, y2 in original image pixels)',
-      ...scan.result.detections.map(formatDetection),
-      ...(scan.result.count === 0 ? ['No potholes detected.'] : []),
-    ];
+    const details: string[] = [];
+    if (scan.kind === 'video') {
+      const { sampledFrames, hitFrames, totalDetections, maxDetections } = videoStats(scan.result);
+      details.push(
+        `Video Dimensions:     ${dimensions}`,
+        `Duration:              ${scan.result.duration.toFixed(3)} seconds`,
+        `Frame Sampling:        ${scan.sampling === 'auto' ? 'Auto' : 'Manual'}`,
+        `Frame Interval:        ${scan.result.frame_interval}${scan.sampling === 'auto' ? ' (includes the final frame)' : ''}`,
+        `Frame Skip:            ${scan.result.frame_interval - 1}`,
+        `Sampled Frames:        ${sampledFrames}`,
+        `Frames With Potholes:  ${hitFrames}`,
+        `Total Detections Across Sampled Frames: ${totalDetections}`,
+        `Maximum Detections In One Frame:       ${maxDetections}`,
+        '----------------------------------------------------',
+        'PER-FRAME DETECTIONS (x1, y1, x2, y2 in original video pixels)',
+        ...scan.result.frames.flatMap(({ timestamp, detections }) => [
+          `${timestamp.toFixed(3)}s — ${detections.length} detections`,
+          ...detections.map(formatDetection),
+        ]),
+      );
+    } else {
+      details.push(
+        `Image Dimensions:     ${dimensions}`,
+        `Detected Potholes:    ${scan.result.count}`,
+        '----------------------------------------------------',
+        'DETECTIONS (x1, y1, x2, y2 in original image pixels)',
+        ...scan.result.detections.map(formatDetection),
+        ...(scan.result.count === 0 ? ['No potholes detected.'] : []),
+      );
+    }
     const reportLines = [
       '====================================================',
       'POTHOLEAI ROAD INSPECTION & ANALYTICS REPORT',
@@ -554,19 +580,25 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
   const result = completedScan?.kind === 'image' ? completedScan.result : undefined;
   const videoScan = completedScan?.kind === 'video' ? completedScan : undefined;
   const isVideo = activeItem?.type === 'video';
-  const frames = videoScan?.result.frames;
-  const hitFrames = frames?.filter(({ detections }) => detections.length).length;
+  const samplingMode = activeItem?.samplingMode ?? 'auto';
+  const sampling = samplingMode === 'manual' ? frameSkip : 'auto';
+  const stats = videoScan ? videoStats(videoScan.result) : undefined;
   const scanConfidence = completedScan?.confidence.toFixed(2);
   const imageDimensions = result ? `${result.width} × ${result.height}` : undefined;
   const topConfidence = result?.detections.length
     ? formatConfidence(Math.max(...result.detections.map(({ confidence }) => confidence)))
     : undefined;
   const progress = activeScan?.status === 'scanning' ? activeScan.progress : undefined;
+  const autoPlan = activeScan?.status === 'scanning' && activeScan.sampling === 'auto' ? progress
+    : videoScan?.sampling === 'auto' ? { frame_interval: videoScan.result.frame_interval, total: videoScan.result.frames.length }
+    : undefined;
   const videoProgress = progress?.processed ? `${progress.processed} / ${progress.total} sampled frames` : 'Preparing video…';
   const taskStepsList: TaskStep[] = isVideo ? [
     { id: 'scan', label: 'Scan video' },
-    { id: 'frames', label: 'Sampled frames', meta: frames?.length.toString() },
-    { id: 'detections', label: 'Frames with potholes', meta: hitFrames?.toString() },
+    { id: 'frames', label: 'Sampled frames', meta: stats?.sampledFrames.toString() },
+    { id: 'detections', label: 'Frames with potholes', meta: stats?.hitFrames.toString() },
+    { id: 'total', label: 'Total detections (sampled frames)', meta: stats?.totalDetections.toString() },
+    { id: 'maximum', label: 'Max detections in one frame', meta: stats?.maxDetections.toString() },
     { id: 'confidence', label: 'Confidence threshold', meta: scanConfidence },
   ] : [
     { id: 'scan', label: 'Scan image' },
@@ -575,8 +607,8 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
     { id: 'dimensions', label: 'Image dimensions', meta: imageDimensions },
   ];
   const summaryCards = isVideo ? [
-    { id: 'frames', heading: 'Frames With Potholes', statement: frames ? `${hitFrames} of ${frames.length} sampled frames had detections.` : 'Scan a video to see which frames have potholes.' },
-    { id: 'sampling', heading: 'Frame Sampling', statement: videoScan ? `Scanned every ${videoScan.frameSkip + 1} frame(s).` : 'Set Frame Skip in Settings.' },
+    { id: 'frames', heading: 'Frames With Potholes', statement: stats ? `${stats.hitFrames} of ${stats.sampledFrames} sampled frames had detections.` : 'Scan a video to see which frames have potholes.' },
+    { id: 'sampling', heading: 'Frame Sampling', statement: videoScan ? `Scanned every ${videoScan.result.frame_interval} frame(s).` : 'Set Frame Skip in Settings.' },
     { id: 'threshold', heading: 'Confidence Threshold', statement: scanConfidence ? `${scanConfidence} used for this scan.` : 'Set the minimum confidence in Settings.' },
     { id: 'duration', heading: 'Video Duration', statement: videoScan ? `${videoScan.result.duration.toFixed(2)} seconds.` : 'Scan a video to see its duration.' },
   ] : [
@@ -588,9 +620,9 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
   const currentSummaryCard = summaryCards[summaryIndex];
   const scanFailed = activeScan?.status === 'error';
   const canRescan = scanFailed || activeScan?.status === 'pending'
-    || (completedScan !== null && !matchesSettings(completedScan, confidenceThreshold, frameSkip));
+    || (completedScan !== null && !matchesSettings(completedScan, confidenceThreshold, sampling));
   const previewNotice = scanFailed ? 'Scan failed'
-    : hitFrames === 0 ? 'No detections in sampled frames'
+    : stats?.hitFrames === 0 ? 'No detections in sampled frames'
     : result?.count === 0 ? 'No potholes detected'
     : null;
 
@@ -655,8 +687,34 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ isOpen, onClose }) =
                     />
                   </div>
 
+                  {isVideo && (
+                    <div className="space-y-2">
+                      <label className="flex flex-col gap-2 text-sm font-medium text-[#111111]">
+                        Frame Sampling
+                        <select
+                          className="min-h-9 w-full rounded-md border border-[#e5e7eb] bg-white px-2 text-[13px]"
+                          value={samplingMode}
+                          onChange={(event) => {
+                            const samplingMode = event.currentTarget.value === 'manual' ? 'manual' : 'auto';
+                            setQueue((items) => items.map((item) => item.id === activeId ? { ...item, samplingMode } : item));
+                          }}
+                        >
+                          <option value="auto">Auto (Recommended)</option>
+                          <option value="manual">Manual</option>
+                        </select>
+                      </label>
+                      {samplingMode === 'auto' && (
+                        <p className="text-[13px] text-[#6a7282]" aria-live="polite">
+                          {autoPlan
+                            ? `Every ${autoPlan.frame_interval} frame(s), including the final frame · ${autoPlan.total} sampled frames`
+                            : 'Up to 30 sampled frames. The interval appears after video validation.'}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   {/* Slider 2: Frame Skip */}
-                  <div className="space-y-2">
+                  <div className="space-y-2" hidden={isVideo && samplingMode === 'auto'}>
                     <div className="flex items-center justify-between gap-2">
                       <Label title="Number of frames skipped between video samples">Frame Skip</Label>
                       <motion.span

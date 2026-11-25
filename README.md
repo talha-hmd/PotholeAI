@@ -12,15 +12,15 @@
 
 ## Overview
 
-**PotholeAI** is a computer-vision web application that detects potholes in road images, camera stills, and short videos. The React scanner sends selected media to a FastAPI server running YOLO26m on CPU.
+**PotholeAI** is a computer-vision web application that detects potholes in road images, camera stills, and videos up to 60 seconds. The React scanner sends selected media to a FastAPI server running YOLO26m on CPU.
 
 ### Key Highlights
 - **YOLO26m validation** · mAP@50 **78.88%**, precision **79.21%**, recall **72.48%**, mAP@50–95 **49.79%**, and peak F1 **0.76** at confidence **0.385**. The best checkpoint was epoch 97 of 100, trained at a size of 800 px.
 - **Interactive Road Scanner Modal:**
   - Drag-and-drop multi-file upload queue for both **road images and videos** (`useImageUpload`) plus live **In-App Camera** capture.
   - **Gemini-Style WebGL Glyph Shimmer (`GlyphBackground`):** Custom WebGL fragment shader rendering animated glyph clouds and wave ripples while road media is being scanned.
-  - **Interactive `Before / After` Split Comparison Slider:** Compare raw road frames against AI bounding-box detections with a spring-animated pill handle.
-  - **Companion Analytics & Settings Panel:** Collapsible **`Settings`** (`Confidence Threshold` and `Frame Skip`), **`Results`**, and **`Summary`** cards show detections and video sampling results with downloadable reports.
+  - **Interactive `Before / After` Split Comparison Slider:** Compare an uploaded image with its AI bounding boxes. Videos show boxes in the inline player.
+  - **Companion Analytics & Settings Panel:** Adjust the confidence threshold and choose Auto or Manual video sampling in **Settings**. **Results** and **Summary** show scan details, and reports are downloadable.
 - **Motion & Micro-Interactions:**
   - Scroll-morphing glassmorphic navbar that collapses into a floating circular menu trigger on scroll down.
   - Light-mode interactive hover grid background (`InteractiveGrid`), pointer-origin radial fill buttons (`OriginButton`), and `ShimmerButton` CTAs.

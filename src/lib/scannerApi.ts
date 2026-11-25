@@ -21,13 +21,17 @@ export interface VideoDetectionResult {
   width: number;
   height: number;
   duration: number;
+  frame_interval: number;
   frames: VideoFrameResult[];
 }
 
 export interface VideoProgress {
   processed: number;
   total: number;
+  frame_interval: number;
 }
+
+export type VideoSampling = 'auto' | number;
 
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '');
 
@@ -35,7 +39,7 @@ async function upload(
   file: File,
   confidence: number,
   signal: AbortSignal,
-  frameSkip?: number
+  frameSkip?: VideoSampling
 ): Promise<Response> {
   if (!apiBaseUrl) {
     throw new Error('Scanner API is not configured. Set VITE_API_BASE_URL.');
@@ -97,7 +101,7 @@ export async function detectImage(
 export async function detectVideo(
   file: File,
   confidence: number,
-  frameSkip: number,
+  frameSkip: VideoSampling,
   signal: AbortSignal,
   onProgress: (progress: VideoProgress) => void
 ): Promise<VideoDetectionResult> {
@@ -121,15 +125,17 @@ export async function detectVideo(
           | { type: 'error'; message: string };
         if (event.type === 'progress') {
           if (!Number.isSafeInteger(event.processed) || !Number.isSafeInteger(event.total) ||
-              event.total < 1 || event.processed < 0 || event.processed > event.total) {
+              event.total < 1 || event.processed < 0 || event.processed > event.total ||
+              !Number.isSafeInteger(event.frame_interval) || event.frame_interval < 1) {
             throw new Error('The scanner API returned invalid video progress.');
           }
-          onProgress({ processed: event.processed, total: event.total });
+          onProgress({ processed: event.processed, total: event.total, frame_interval: event.frame_interval });
         } else if (event.type === 'error') {
           throw new Error(event.message);
         } else if (event.type === 'result') {
           const data = event.result;
           if (!data || !hasDimensions(data) || !Number.isFinite(data.duration) || data.duration <= 0 ||
+              !Number.isSafeInteger(data.frame_interval) || data.frame_interval < 1 ||
               !Array.isArray(data.frames) || data.frames.length === 0 ||
               !data.frames.every((frame, index) =>
                 frame && Number.isFinite(frame.timestamp) && frame.timestamp >= 0 &&
