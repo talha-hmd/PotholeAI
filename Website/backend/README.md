@@ -1,8 +1,8 @@
 # PotholeAI detection API
 
 Use a Python 3.11 virtual environment and keep the trained checkpoint at
-`backend/models/best.pt`. Run these commands from the repository root. In the existing Windows
-verification environment, use `.\.model-verification.local\Scripts\python.exe`
+`Website/backend/models/best.pt`. Run these commands from `Website/`. In the existing Windows
+verification environment, use `..\.model-verification.local\Scripts\python.exe`
 in place of `python` and skip the CPU wheel install.
 
 ```sh
@@ -99,7 +99,7 @@ curl.exe -N -F "file=@road-clip.mp4" -F "confidence=0.45" -F "frame_skip=2" http
 2. Copy `backend/.env.example` to `backend/.env` and include the frontend's
    exact origin in `CORS_ORIGINS`. The example includes both local Vite URLs.
    Start the backend and check `GET /health`.
-3. Run `npm run dev` from the repository root and open the scanner. Choose a
+3. Run `npm run dev` from `Website/` and open the scanner. Choose a
    JPEG, PNG, WebP, MP4, or WebM file, or take a camera photo. To apply new scan
    settings to a completed file, use the rescan button in Results.
 

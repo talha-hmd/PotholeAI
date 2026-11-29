@@ -16,7 +16,7 @@ Confirm `origin` is the intended team repository. Before opening a pull request,
 
 ```bash
 git status --short --branch
-git check-ignore -v backend/models/best.pt backend/.env .env.local .model-verification.local/
+git check-ignore -v Website/backend/models/best.pt Website/backend/.env Website/.env.local .model-verification.local/
 git diff --cached --check
 git diff --cached --name-only
 git ls-files -- '*.pt' '*.pth'
@@ -36,13 +36,14 @@ After approval, commit the reviewed files, publish the feature branch, and open 
    cd PotholeAI
    # Replace origin/main with the approved release branch or commit when applicable.
    git switch --detach origin/main
+   cd Website
    sudo docker build -f backend/Dockerfile -t potholeai-api:handoff .
    ```
 
 3. Transfer the model once from the authorized local copy. On the local machine, substitute the public IPv4 for `VM_IP`.
 
    ```bash
-   scp backend/models/best.pt ubuntu@VM_IP:~/potholeai-best.pt
+   scp Website/backend/models/best.pt ubuntu@VM_IP:~/potholeai-best.pt
    ```
 
    On the VM, verify the checksum before installing the file. The container uses group ID `10001` to read the mounted file.
@@ -108,7 +109,7 @@ After approval, commit the reviewed files, publish the feature branch, and open 
 
 ## 3. Connect Vercel and verify staging
 
-1. Import the approved branch into an eligible Vercel Hobby project. Set the **repository root**, **Vite** preset, and **Node.js 22.x**. [`vercel.json`](../vercel.json) sets `npm ci`, `npm run build`, and `dist`. Use the approved branch as the initial production branch for the demo project, or add the exact preview origin to the backend CORS list before testing it.
+1. Import the approved branch into an eligible Vercel Hobby project. Set **Root Directory** to **`Website`**, the framework preset to **Vite**, and the Node.js version to **22.x**. [`vercel.json`](../vercel.json) runs `npm ci` and `npm run build` from that folder and publishes its `dist` directory. Use the approved branch as the initial production branch for the demo project, or add the exact preview origin to the backend CORS list before testing it.
 2. Set `VITE_API_BASE_URL=https://potholeai-api.duckdns.org` using the actual HTTPS API hostname. Set it for the deployment environment before the build. The value is public and baked into the frontend. Use the same actual frontend origin in `CORS_ORIGINS`, then rebuild or restart as appropriate after changes.
 3. Confirm HTTPS health and browser CORS. Scan the sample road image and a camera still. Test a short MP4 and WebM, confirm progress arrives before results, cancel a video and retry, then test a near-limit 60-second upload in Auto and a 60-sample clip in Manual. Note peak RAM and processing time. Check that an image submitted during a video scan receives HTTP 429 and succeeds on retry. Review the fixed [API limits](../backend/README.md#endpoints) before doing this test.
 4. Before wider release, confirm the team's privacy and licensing decisions and review the hosted results. CORS and rate limits leave the API anonymous. Use approved media, keep the initial audience small, and monitor response times and temporary disk use.

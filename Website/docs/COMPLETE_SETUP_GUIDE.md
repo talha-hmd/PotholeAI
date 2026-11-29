@@ -63,18 +63,19 @@ Set-Location -LiteralPath (Join-Path $HOME 'PotholeAI')
 code -n .
 ```
 
-`git clone` downloads the source. The second `Set-Location` enters the project folder. `code -n .` opens that folder in its own VS Code window. You can also use **File → Open Folder** and select `PotholeAI`.
+`git clone` downloads the source. The second `Set-Location` enters the repository. `code -n .` opens it in VS Code. You can also use **File → Open Folder** and select `PotholeAI`.
 
 In the new VS Code terminal, check where you are.
 
 ```powershell
+Set-Location -LiteralPath '.\Website'
 Get-Location
 git branch --show-current
 Test-Path -LiteralPath '.\package.json' -PathType Leaf
 Test-Path -LiteralPath '.\backend\requirements.txt' -PathType Leaf
 ```
 
-Expect your `PotholeAI` path, `main`, and `True` for both files on a new clone. This folder is the **project root**. Run the installation and startup commands there. If you cloned elsewhere, use your actual folder path in place of `Join-Path $HOME 'PotholeAI'` in the terminal startup blocks.
+Expect a path ending in `PotholeAI\Website`, branch `main`, and `True` for both files on a new clone. In this guide, **project root** means `Website/`. Run installation and startup commands there. If you cloned elsewhere, use your actual `Website` path in the startup blocks.
 
 | What you see | What it contains |
 | --- | --- |
@@ -199,7 +200,7 @@ Use two PowerShell terminals in VS Code. Leave both running while you use the sc
 ### 8.1 Terminal 1 — FastAPI backend
 
 ```powershell
-Set-Location -LiteralPath (Join-Path $HOME 'PotholeAI')
+Set-Location -LiteralPath (Join-Path $HOME 'PotholeAI\Website')
 & .\.venv\Scripts\Activate.ps1
 python -B -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
@@ -221,7 +222,7 @@ curl.exe -fsS http://127.0.0.1:8000/health
 Use the **+** button in the VS Code terminal panel for a second PowerShell terminal.
 
 ```powershell
-Set-Location -LiteralPath (Join-Path $HOME 'PotholeAI')
+Set-Location -LiteralPath (Join-Path $HOME 'PotholeAI\Website')
 npm.cmd run dev -- --host 127.0.0.1 --port 5173 --strictPort
 ```
 
@@ -297,7 +298,7 @@ flowchart LR
 | [`backend/video.py`](../backend/video.py) | Validates and samples videos, streams progress and results, and cleans up temporary video files. |
 | [`backend/request_limits.py`](../backend/request_limits.py) | Enforces scan rate and concurrency limits before parsing uploads. |
 | [`vite.config.ts`](../vite.config.ts) and [`package.json`](../package.json) | Define the frontend tool settings and npm commands. |
-| [`backend/requirements.txt`](../backend/requirements.txt) and [`.gitignore`](../.gitignore) | Pin the direct Python dependencies and keep local dependencies, configuration, and weights out of Git. |
+| [`backend/requirements.txt`](../backend/requirements.txt) and [`.gitignore`](../../.gitignore) | Pin the direct Python dependencies and keep local dependencies, configuration, and weights out of Git. |
 
 ## 11. Troubleshoot common errors
 
