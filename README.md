@@ -16,7 +16,7 @@ Built with **React 19, TypeScript, Tailwind CSS v4, Framer Motion, FastAPI, and 
 ---
 
 ## Project Links & Deliverables
-* **Demonstration Video:** [Watch Project Demo Video](PASTE_DEMO_VIDEO_LINK_HERE)
+* **Demonstration Video:** [Watch Project Demo Video](https://quick-share.app/v/fVTkal95ZKtiQGFGS_PAZ)
 * **Final Technical Report:** [`F26-1.pdf`](F26-1.pdf)
 * **Training & Evaluation Notebook:** [`F26-1.ipynb`](F26-1.ipynb)
 
