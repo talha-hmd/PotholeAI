@@ -44,9 +44,9 @@ Built with **React 19, TypeScript, Tailwind CSS v4, Framer Motion, FastAPI, and 
 * **AI Summary Cards & Results Export:** Generates 2–4 concise, plain-English road insight cards via the Gemini API and lets users download annotated results.
 
 ### Web Application Preview
-![Photo Detection Demo](Website/docs/photoDetection.png)
+![Photo Detection Demo](Website/docs/photoDetection.jpeg)
 
-![Video Tracking Demo](Website/docs/videoDetection.png)
+![Video Tracking Demo](Website/docs/videoDetection.jpeg)
 
 ---
 
