@@ -4,6 +4,7 @@ export interface Detection {
   confidence: number;
   bbox: [number, number, number, number];
   track_id?: number | null;
+  hold_seconds?: number;
 }
 
 export interface SummaryCard {
@@ -112,6 +113,8 @@ function validDetections(detections: unknown): detections is Detection[] {
     detection && typeof detection.class_name === 'string' &&
     Number.isInteger(detection.class_id) && Number.isFinite(detection.confidence) &&
     (detection.track_id == null || Number.isSafeInteger(detection.track_id)) &&
+    (detection.hold_seconds === undefined || (Number.isFinite(detection.hold_seconds) &&
+      detection.hold_seconds >= 0 && detection.hold_seconds <= 0.08)) &&
     Array.isArray(detection.bbox) && detection.bbox.length === 4 &&
     detection.bbox.every(Number.isFinite)
   );

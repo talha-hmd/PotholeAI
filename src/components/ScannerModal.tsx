@@ -111,7 +111,7 @@ function DetectionOverlay({ result, comparison = false, contain = false, display
               className="absolute -top-5 left-0 bg-[#ef4444] text-white text-[10px] font-bold px-1.5 py-0.5 rounded-t whitespace-nowrap"
               style={{ fontFamily: 'var(--font-geist-mono)' }}
             >
-              {class_name} {formatConfidence(confidence)}
+              {class_name} {contain ? `${Math.round(confidence * 100)}%` : formatConfidence(confidence)}
             </span>
           </div>
         ))}
@@ -146,11 +146,11 @@ function VideoPreview({ url, result }: { url: string; result?: VideoDetectionRes
       return;
     }
     const gap = right ? right.timestamp - left.timestamp : Infinity;
-    const following = gap <= 0.35 ? (right.overlay ?? right.detections) : [];
+    const following = gap <= 0.50 ? (right.overlay ?? right.detections) : [];
     const matches = new Map(following.map((box) => [box.track_id, box.bbox]));
     setDetections(previous.flatMap((box) => {
       const endpoint = box.track_id == null ? undefined : matches.get(box.track_id);
-      if (!endpoint) return elapsed <= 0.08 ? [box] : [];
+      if (!endpoint) return elapsed < (box.hold_seconds ?? 0.08) ? [box] : [];
       const blend = (value: number, index: number) => value + (endpoint[index] - value) * elapsed / gap;
       const [x1, y1, x2, y2] = box.bbox;
       return [{ ...box, bbox: [blend(x1, 0), blend(y1, 1), blend(x2, 2), blend(y2, 3)] }];
