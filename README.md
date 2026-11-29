@@ -86,34 +86,31 @@ PotholeAI/
 ## How to Run Locally
 
 ### Prerequisites
-* **Python 3.10+** (for the FastAPI + YOLO26m backend)
-* **Node.js 18+** and **npm** (for the React + Vite frontend)
+* **64-bit Python 3.11** for the FastAPI + YOLO26m backend
+* **Node.js 22** and **npm** for the React + Vite frontend
 
 ### 1. Clone the Repository
 ```bash
-git clone PASTE_YOUR_GITHUB_LINK_HERE
+git clone https://github.com/talha-hmd/PotholeAI.git
 cd PotholeAI/Website
 ```
 
 ### 2. Start the FastAPI Backend
-1. Navigate into the backend folder and install Python dependencies:
-   ```bash
-   cd backend
-   pip install -r requirements.txt
-   ```
-2. *(Optional)* Copy `.env.example` to `.env` in `Website/` (or `Website/backend/`) and add your `GEMINI_API_KEY` for AI summary cards (built-in fallback summaries work automatically without an API key).
-3. Ensure the trained `YOLO26m` weights file (`best.pt`, `44.0 MB`) is placed inside `Website/backend/` as configured, then start the API server:
-   ```bash
-   uvicorn main:app --reload --port 8000
-   ```
+On your first run, follow the [complete setup guide](Website/docs/COMPLETE_SETUP_GUIDE.md) to create the Python environment, install CPU dependencies, and configure the two local settings files. Put the checkpoint supplied by the team lead at `Website/backend/models/best.pt`.
+
+From `Website/`, start FastAPI in PowerShell.
+
+```powershell
+& '.\.venv\Scripts\python.exe' -B -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+[Backend health](http://127.0.0.1:8000/health) should show `{"ready":true}`.
 
 ### 3. Start the React Frontend
-1. Open a second terminal inside `PotholeAI/Website` and install Node packages:
-   ```bash
-   npm install
-   ```
-2. Launch the development server:
-   ```bash
-   npm run dev
-   ```
-3. Open the local URL shown in your terminal (typically `http://localhost:5173`), upload a road photo or dashcam video, and inspect the detections.
+Open a second terminal in `Website/`. Run `npm.cmd ci` on your first setup, then start Vite.
+
+```powershell
+npm.cmd run dev -- --host 127.0.0.1 --port 5173 --strictPort
+```
+
+Leave both terminals open and visit [PotholeAI](http://127.0.0.1:5173/).

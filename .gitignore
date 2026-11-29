@@ -44,7 +44,7 @@ secrets/
 /rea/
 /Assets/
 /inspiration/
-src/components/DashboardCarouselSection.tsx
+/Website/src/components/DashboardCarouselSection.tsx
 
 # Logs & OS / Editor files
 logs
