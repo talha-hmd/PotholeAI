@@ -26,9 +26,9 @@ Built with **React 19, TypeScript, Tailwind CSS v4, Framer Motion, FastAPI, and 
 **PotholeAI** is an end-to-end computer vision web application designed to detect and track road potholes across South Asian road conditions. Users can upload road photos, capture camera stills, or scan dashcam videos (up to 60 seconds). The React frontend sends media to a local **FastAPI** backend running **YOLO26m** (`800×800`), which detects potholes, tracks unique craters across video frames without double-counting, flags overlapping boxes, and generates concise AI road-condition summary cards.
 
 ### System Architecture
-[How The Model Was Built](Website/docs/screenshots/modelbuilt.png)
+[How The Model Was Built](Website/docs/modelbuilt.png)
 
-[How The Website Works](Website/docs/screenshots/websitework.png)
+[How The Website Works](Website/docs/websitework.png)
 
 ---
 
@@ -44,9 +44,9 @@ Built with **React 19, TypeScript, Tailwind CSS v4, Framer Motion, FastAPI, and 
 * **AI Summary Cards & Results Export:** Generates 2–4 concise, plain-English road insight cards via the Gemini API and lets users download annotated results.
 
 ### Web Application Preview
-![Photo Detection Demo](Website/docs/PHOTO_DEMO_SCREENSHOT.png)
+![Photo Detection Demo](Website/docs/photoDetection.png)
 
-![Video Tracking Demo](Website/docs/VIDEO_DEMO_SCREENSHOT.png)
+![Video Tracking Demo](Website/docs/videoDetection.png)
 
 ---
 
