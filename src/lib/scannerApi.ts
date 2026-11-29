@@ -3,6 +3,12 @@ export interface Detection {
   class_name: string;
   confidence: number;
   bbox: [number, number, number, number];
+  track_id?: number | null;
+}
+
+export interface SummaryCard {
+  title: string;
+  text: string;
 }
 
 export interface DetectionResult {
@@ -10,11 +16,18 @@ export interface DetectionResult {
   height: number;
   count: number;
   detections: Detection[];
+  stats: {
+    possible_duplicates: number;
+    average_certainty: number | null;
+    damage_area_percent: number;
+  };
+  summary: SummaryCard[];
 }
 
 export interface VideoFrameResult {
   timestamp: number;
   detections: Detection[];
+  overlay?: Detection[];
 }
 
 export interface VideoDetectionResult {
@@ -23,17 +36,33 @@ export interface VideoDetectionResult {
   duration: number;
   frame_interval: number;
   frames: VideoFrameResult[];
+  stats: {
+    tracked_potholes: number;
+    frames_with_damage: number;
+    worst_frame_count: number;
+    frames_checked: number;
+    damage_frame_percent: number;
+    average_certainty: number | null;
+  };
+  summary: SummaryCard[];
+  export_token: string | null;
+  export_error?: string;
 }
 
 export interface VideoProgress {
   processed: number;
   total: number;
   frame_interval: number;
+  exporting?: boolean;
 }
 
 export type VideoSampling = 'auto' | number;
 
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '');
+
+export function videoExportUrl(token: string) {
+  return `${apiBaseUrl}/api/video-export/${encodeURIComponent(token)}`;
+}
 
 async function upload(
   file: File,
@@ -60,6 +89,9 @@ async function upload(
   if (!response.ok) {
     const data = await response.json().catch(() => null);
     if (typeof data?.detail === 'string') throw new Error(data.detail);
+    if (Array.isArray(data?.detail) && typeof data.detail[0]?.msg === 'string') {
+      throw new Error(data.detail[0].msg);
+    }
     if (response.status === 413) {
       throw new Error(frameSkip === undefined
         ? 'Upload a smaller image (up to 10 MiB and 20 megapixels).'
@@ -79,10 +111,20 @@ function validDetections(detections: unknown): detections is Detection[] {
   return Array.isArray(detections) && detections.every((detection) =>
     detection && typeof detection.class_name === 'string' &&
     Number.isInteger(detection.class_id) && Number.isFinite(detection.confidence) &&
+    (detection.track_id == null || Number.isSafeInteger(detection.track_id)) &&
     Array.isArray(detection.bbox) && detection.bbox.length === 4 &&
     detection.bbox.every(Number.isFinite)
   );
 }
+
+function validSummary(summary: unknown): summary is SummaryCard[] {
+  return Array.isArray(summary) && summary.length >= 2 && summary.length <= 4 &&
+    summary.every((card) => card && typeof card.title === 'string' && typeof card.text === 'string');
+}
+
+const isPercent = (value: number) => Number.isFinite(value) && value >= 0 && value <= 100;
+const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const isCertainty = (value: number | null) => value === null || isPercent(value);
 
 export async function detectImage(
   file: File,
@@ -92,7 +134,9 @@ export async function detectImage(
   const response = await upload(file, confidence, signal);
   const data = await response.json().catch(() => null) as DetectionResult | null;
   if (!data || !hasDimensions(data) || !validDetections(data.detections) ||
-      data.count !== data.detections.length) {
+      data.count !== data.detections.length || !data.stats || !validSummary(data.summary) ||
+      !isCount(data.stats.possible_duplicates) || !isCertainty(data.stats.average_certainty) ||
+      !isPercent(data.stats.damage_area_percent)) {
     throw new Error('The scanner API returned an invalid result.');
   }
   return data;
@@ -129,18 +173,25 @@ export async function detectVideo(
               !Number.isSafeInteger(event.frame_interval) || event.frame_interval < 1) {
             throw new Error('The scanner API returned invalid video progress.');
           }
-          onProgress({ processed: event.processed, total: event.total, frame_interval: event.frame_interval });
+          onProgress(event);
         } else if (event.type === 'error') {
           throw new Error(event.message);
         } else if (event.type === 'result') {
           const data = event.result;
           if (!data || !hasDimensions(data) || !Number.isFinite(data.duration) || data.duration <= 0 ||
               !Number.isSafeInteger(data.frame_interval) || data.frame_interval < 1 ||
+              !data.stats || !validSummary(data.summary) ||
+              !isCount(data.stats.tracked_potholes) || !isCount(data.stats.frames_with_damage) ||
+              !isCount(data.stats.worst_frame_count) || !isPercent(data.stats.damage_frame_percent) ||
+              !isCertainty(data.stats.average_certainty) ||
+              (data.export_token !== null && !/^[a-f0-9]{32}$/.test(data.export_token)) ||
+              (data.export_error !== undefined && typeof data.export_error !== 'string') ||
               !Array.isArray(data.frames) || data.frames.length === 0 ||
+              data.stats.frames_checked !== data.frames.length ||
               !data.frames.every((frame, index) =>
                 frame && Number.isFinite(frame.timestamp) && frame.timestamp >= 0 &&
                 frame.timestamp <= data.duration && (index === 0 || frame.timestamp > data.frames[index - 1].timestamp) &&
-                validDetections(frame.detections)
+                validDetections(frame.detections) && (frame.overlay === undefined || validDetections(frame.overlay))
               )) {
             throw new Error('The scanner API returned an invalid video result.');
           }

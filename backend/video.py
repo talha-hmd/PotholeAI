@@ -3,9 +3,12 @@ import logging
 import multiprocessing as mp
 import shutil
 import struct
+from argparse import Namespace
 from asyncio import get_running_loop
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from fractions import Fraction
+from gc import collect
 from math import ceil
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -14,13 +17,19 @@ from time import monotonic
 from typing import Annotated, Literal
 
 import av
-import numpy as np
+import cv2
 from anyio import CancelScope, to_thread
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import Field
 
-from .inference import load_model, predict
+from .inference import load_model
+from .scan_resources import (
+    LOW_MEMORY_MESSAGE, MODEL_HEADROOM, VIDEO_HEADROOM, WORKER_HEADROOM,
+    is_memory_error, require_memory, require_worker_memory,
+)
+from .scan_stats import video_summary
+from .video_export import bridge_short_gaps, display_pixels, write_annotated_video
 
 MAX_VIDEO_BYTES = 25 * 1024 * 1024
 MAX_DURATION = 60
@@ -29,8 +38,8 @@ MAX_PIXELS = 1920 * 1080
 MAX_FPS = 60
 MAX_FRAMES = MAX_DURATION * MAX_FPS
 MAX_SAMPLES = 60
-AUTO_SAMPLES = 30
-VIDEO_TIMEOUT_SECONDS = 90
+AUTO_SAMPLES = 40
+VIDEO_TIMEOUT_SECONDS = 120
 FrameSkip = Annotated[int, Field(ge=0, le=10)] | Literal["auto"]
 
 router = APIRouter()
@@ -52,6 +61,8 @@ class VideoInfo:
     rotation: int
     frame_interval: int
     samples: list[tuple[int, float]]
+    timestamps: list[float]
+    fps: Fraction
 
 
 def media_format(header: bytes) -> str:
@@ -107,7 +118,10 @@ def inspect_video(path: Path, format_name: str, frame_skip: FrameSkip) -> VideoI
         rotation = 0
         last_time = -1.0
         samples = []
+        timestamps = []
         for index, frame in enumerate(container.decode(stream)):
+            if index % 120 == 0:
+                require_worker_memory(WORKER_HEADROOM)
             validate_size(frame.width, frame.height)
             if frame.is_corrupt or (frame.width, frame.height) != (width, height) or frame.time is None:
                 raise VideoError(422, "The video has damaged frames, changing resolution, or missing timestamps.")
@@ -118,6 +132,7 @@ def inspect_video(path: Path, format_name: str, frame_skip: FrameSkip) -> VideoI
                 raise VideoError(422, "The video has invalid playback timestamps.")
             if index >= MAX_FRAMES or timestamp >= MAX_DURATION:
                 raise VideoError(413, f"Video exceeds the {MAX_DURATION}-second or {MAX_FRAMES:,}-frame limit.")
+            timestamps.append(timestamp)
             if index == 0:
                 rotation = frame.rotation % 360
                 matrix = frame.side_data.get("DISPLAYMATRIX")
@@ -151,7 +166,33 @@ def inspect_video(path: Path, format_name: str, frame_skip: FrameSkip) -> VideoI
             samples = samples[::stride]
             if samples[-1] != last_sample:
                 samples.append(last_sample)
-        return VideoInfo(width, height, duration, rotation, stride, samples)
+        fps = stream.average_rate or Fraction(len(timestamps) / duration).limit_denominator(1001)
+        return VideoInfo(width, height, duration, rotation, stride, samples, fps=fps, timestamps=timestamps)
+
+
+def track_frame(model, tracker, pixels, confidence, imgsz):
+    (result,) = model.predict(
+        source=pixels, imgsz=imgsz, conf=tracker.args.track_low_thresh,
+        device="cpu", quantize=32, verbose=False,
+    )
+    boxes = result.boxes.cpu().numpy()
+    tracks = {int(track[-1]): track for track in tracker.update(boxes, pixels)}
+    height, width = pixels.shape[:2]
+    detections = []
+    for index, score in enumerate(boxes.conf):
+        if score < confidence:
+            continue
+        track = tracks.get(index)
+        coords = track[:4] if track is not None else boxes.xyxy[index]
+        x1, y1, x2, y2 = coords
+        cls = int(boxes.cls[index])
+        detections.append({
+            "class_id": cls, "class_name": result.names[cls], "confidence": float(score),
+            "bbox": [float(max(0, min(bound, value))) for value, bound in
+                     zip((x1, y1, x2, y2), (width, height, width, height), strict=True)],
+            "track_id": int(track[4]) if track is not None else None,
+        })
+    return detections
 
 
 def video_worker(
@@ -159,11 +200,29 @@ def video_worker(
 ) -> None:
     with sender:
         try:
+            cv2.setNumThreads(2)
             info = inspect_video(path, format_name, frame_skip)
             total = len(info.samples)
             progress = {"type": "progress", "total": total, "frame_interval": info.frame_interval}
             sender.send({**progress, "processed": 0})
+            require_worker_memory(MODEL_HEADROOM)
+            import torch
+
+            # Bound CPU inference threads in this spawned process before the first Torch operation.
+            torch.set_num_threads(2)
+            torch.set_num_interop_threads(1)
             model = load_model(model_path)
+            from ultralytics.trackers.bot_sort import BOTSORT
+
+            # Keep one tracker per upload. Weak detections may help match an existing ID
+            # but only detections meeting the requested threshold appear in the results.
+            tracker = BOTSORT(Namespace(
+                track_high_thresh=confidence, track_low_thresh=min(0.10, confidence / 2),
+                new_track_thresh=confidence, track_buffer=max(2, round(0.45 * float(info.fps) / info.frame_interval)),
+                match_thresh=0.8, fuse_score=False, gmc_method="sparseOptFlow",
+                proximity_thresh=0.5, appearance_thresh=0.8, with_reid=False,
+            ))
+            imgsz = min(max(info.width, info.height), 800)
             frames = []
             with open_video(path, format_name) as container:
                 stream = decoder(container)
@@ -171,33 +230,67 @@ def video_worker(
                     next_index, timestamp = info.samples[len(frames)]
                     if index != next_index:
                         continue
-                    pixels = frame.to_ndarray(format="bgr24")
-                    if info.rotation:
-                        pixels = np.ascontiguousarray(np.rot90(pixels, info.rotation // 90))
-                    result = predict(model, pixels, confidence)
+                    require_worker_memory(WORKER_HEADROOM)
+                    pixels = display_pixels(frame, info.rotation)
+                    detections = track_frame(model, tracker, pixels, confidence, imgsz)
                     frames.append({
                         "timestamp": timestamp,
-                        "detections": [detection.model_dump(mode="json") for detection in result.detections],
+                        "detections": detections,
                     })
                     sender.send({**progress, "processed": len(frames)})
                     if len(frames) == total:
                         break
             if len(frames) != total:
                 raise VideoError(422, "Some sampled frames could not be decoded.")
-            sender.send({"type": "result", "result": {
+            # The export only needs box metadata. Release the predictor's tensors and tracker images.
+            del model, tracker, pixels, frame
+            collect()
+            hits = [len(frame["detections"]) for frame in frames]
+            detections = [d for frame in frames for d in frame["detections"]]
+            track_ids = {d["track_id"] for d in detections if d["track_id"] is not None}
+            stats = {
+                "tracked_potholes": len(track_ids),
+                "frames_with_damage": sum(count > 0 for count in hits),
+                "worst_frame_count": max(hits),
+                "frames_checked": total,
+                "average_certainty": round(100 * sum(d["confidence"] for d in detections) / len(detections))
+                if detections else None,
+            }
+            stats["damage_frame_percent"] = round(100 * stats["frames_with_damage"] / total)
+            bridge_short_gaps(frames)
+            result = {
                 "width": info.width,
                 "height": info.height,
                 "duration": info.duration,
                 "frame_interval": info.frame_interval,
                 "frames": frames,
-            }})
+                "stats": stats,
+                "summary": video_summary(stats),
+            }
+            sender.send({"type": "detections", "result": result})
+            sender.send({**progress, "processed": total, "exporting": True})
+            try:
+                with open_video(path, format_name) as container:
+                    write_annotated_video(path.with_name("annotated.mp4"), container.decode(decoder(container)), info, frames)
+                exported = True
+            except (av.FFmpegError, OSError, ValueError) as error:
+                if is_memory_error(error):
+                    raise
+                logger.warning("Annotated video export failed.", exc_info=True)
+                exported = False
+            sender.send({"type": "export", "exported": exported})
         except VideoError as error:
             sender.send({"type": "error", "status": error.status, "message": str(error)})
-        except av.FFmpegError:
-            sender.send({"type": "error", "status": 422, "message": "The video is corrupt or uses an unreadable codec."})
-        except Exception:
-            logger.exception("Video inference failed.")
-            sender.send({"type": "error", "status": 500, "message": "Video inference failed."})
+        except Exception as error:
+            if is_memory_error(error):
+                logger.warning("Video worker ran out of available memory.", exc_info=True)
+                status, message = 503, LOW_MEMORY_MESSAGE
+            elif isinstance(error, av.FFmpegError):
+                status, message = 422, "The video is corrupt or uses an unreadable codec."
+            else:
+                logger.exception("Video inference failed.")
+                status, message = 500, "Video inference failed."
+            sender.send({"type": "error", "status": status, "message": message})
 
 
 def receive_event(reader: Connection, wait: float):
@@ -213,6 +306,7 @@ class VideoJob:
         self.process = None
         self.watchdog = None
         self.deadline = 0.0
+        self.timed_out = False
         self.finished = False
 
     def start(self, format_name: str, model_path: Path, confidence: float, frame_skip: FrameSkip):
@@ -231,21 +325,27 @@ class VideoJob:
     def expire(self):
         # Enforce the deadline even if the client stops reading the response.
         if self.process.is_alive():
+            self.timed_out = True
             self.process.kill()
 
     async def event(self, request: Request):
         while True:
             remaining = self.deadline - monotonic()
-            if remaining <= 0:
+            if self.timed_out or remaining <= 0:
                 raise VideoError(504, "Video scan timed out. Try a shorter clip or a higher Frame Skip.")
             if await request.is_disconnected():
                 raise VideoError(499, "Video scan cancelled.")
             try:
                 event = await to_thread.run_sync(receive_event, self.reader, min(remaining, 0.1))
             except EOFError as error:
-                if monotonic() >= self.deadline:
+                if self.timed_out or monotonic() >= self.deadline:
                     raise VideoError(504, "Video scan timed out. Try a shorter clip or a higher Frame Skip.") from error
-                raise VideoError(500, "The video processor stopped unexpectedly.") from error
+                await to_thread.run_sync(self.process.join, 0.25)
+                code = self.process.exitcode
+                logger.warning("Video worker exited early (exit code %s).", code)
+                if code is not None and (code & 0xFFFFFFFF) in {0xC0000017, 0xC000012D}:
+                    raise VideoError(503, LOW_MEMORY_MESSAGE) from error
+                raise VideoError(500, "The video processor stopped unexpectedly. Try a shorter clip or Auto sampling.") from error
             if event is not None:
                 return event
 
@@ -309,7 +409,7 @@ async def detect_video(
     job: Annotated[VideoJob, Depends(video_job)],
     file: Annotated[UploadFile, File(description="One MP4 or WebM video")],
     confidence: Annotated[float, Form(ge=0, le=1)] = 0.45,
-    frame_skip: Annotated[FrameSkip, Form()] = 2,
+    frame_skip: Annotated[FrameSkip, Form()] = 1,
 ):
     if request.app.state.model is None:
         raise HTTPException(503, "Model is not ready.")
@@ -318,27 +418,61 @@ async def detect_video(
 
     try:
         format_name = media_format(await file.read(4096))
+        require_memory(VIDEO_HEADROOM)
         await file.seek(0)
         await to_thread.run_sync(stage_video, file.file, job.path)
         await file.close()
+        require_memory(VIDEO_HEADROOM)
         job.start(format_name, request.app.state.model_path, confidence, frame_skip)
         first = await job.event(request)
         if first["type"] == "error":
             raise VideoError(first["status"], first["message"])
     except VideoError as error:
-        raise HTTPException(error.status, str(error)) from error
+        headers = {"Retry-After": "5"} if error.status == 503 else None
+        raise HTTPException(error.status, str(error), headers=headers) from error
+    except Exception as error:
+        if not is_memory_error(error):
+            raise
+        raise HTTPException(503, LOW_MEMORY_MESSAGE, headers={"Retry-After": "5"}) from error
 
     async def stream():
         event = first
+        result = None
         while True:
-            if event["type"] != "progress":
+            if event["type"] == "detections":
+                result = event["result"]
+            elif event["type"] == "progress":
+                yield json.dumps(event) + "\n"
+            else:
+                if result is not None and event.get("status") != 499:
+                    result["export_token"] = None
+                    if event.get("exported"):
+                        try:
+                            result["export_token"] = request.app.state.video_exports.publish(
+                                job.path.with_name("annotated.mp4")
+                            )
+                        except OSError:
+                            logger.warning("Could not publish the annotated export.", exc_info=True)
+                    elif event.get("status") == 504:
+                        result["export_error"] = "Annotated video export timed out. Your scan results are available."
+                    elif event.get("status") == 503:
+                        result["export_error"] = "Not enough memory to export the annotated video. Your scan results are available."
+                    event = {"type": "result", "result": result}
                 await job.finish()
                 yield json.dumps(event) + "\n"
                 return
-            yield json.dumps(event) + "\n"
             try:
                 event = await job.event(request)
             except VideoError as error:
                 event = {"type": "error", "status": error.status, "message": str(error)}
 
     return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/video-export/{token}", response_class=FileResponse)
+async def download_video_export(token: str, request: Request):
+    path = request.app.state.video_exports.find(token)
+    if path is None:
+        raise HTTPException(404, "This video export expired. Scan the clip again.")
+    return FileResponse(path, media_type="video/mp4", filename="potholeai-annotated.mp4",
+                        headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})

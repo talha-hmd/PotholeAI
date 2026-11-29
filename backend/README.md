@@ -22,11 +22,15 @@ variables in the process environment. Process variables take precedence.
 | `SCAN_RATE_GLOBAL` | Positive integer. Defaults to 60 admitted scan requests across all clients in the same window. |
 
 The API worker loads one model at startup and runs CPU inference at
-`imgsz=800`. Both scan routes share the rate budgets. The worker permits one
-image/camera request and one video request concurrently, including uploads and
-streamed responses. Busy and rate-limited requests return HTTP 429 with
-`Retry-After`. Health checks are outside these limits. Run one worker because
-the limits are process-local. See the [free deployment guide](../docs/DEPLOYMENT.md)
+`imgsz=800`. Both scan routes share the rate budgets and one scan slot, including
+upload and worker cleanup. API processes sharing the same local temporary
+directory share the scan lock. Busy and rate-limited requests return HTTP 429
+with `Retry-After`. On Windows, a new image scan needs 768 MiB of available RAM
+and commit headroom, and a new video scan needs 1.5 GiB. The video worker also
+checks for falling headroom and honors Windows Job Object per-process commit
+limits. Low memory returns HTTP 503 or a streamed error. Health checks are
+outside these limits. Run one API worker because the rate budgets are
+process-local. See the [free deployment guide](../docs/DEPLOYMENT.md)
 for the container and trusted proxy settings.
 
 ## Endpoints
@@ -42,18 +46,22 @@ for the container and trusted proxy settings.
   after applying any EXIF orientation.
 - `POST /api/detect-video` accepts multipart `file` (MP4 or WebM),
   `confidence` (0 to 1, default 0.45), and `frame_skip` (`auto` or 0 to 10,
-  default 2 for API callers that omit it). Frame Skip 2 processes frames 0, 3,
-  6, and so on. Auto samples up to 30 frames using the actual decoded frame
+  default 1 for API callers that omit it). Frame Skip 0 checks every frame and
+  Frame Skip 1 checks frames 0, 2, 4, and so on. Auto samples up to 40 frames using the actual decoded frame
   count and includes the first and final frames. The response is
   `application/x-ndjson` with one JSON object per line. Progress objects have
   `type: "progress"`, `processed`, `total`, and `frame_interval` (the stride
   in decoded frames). The terminal result has `width`, `height`, `duration`,
-  `frame_interval`, and `frames`. Auto may use a shorter interval for the last sample.
+  `frame_interval`, `frames`, `stats`, `summary`, and an optional
+  `export_token`. Auto may use a shorter interval for the last sample.
   Each frame has a `timestamp` in playback seconds and `detections` in the
   same format as the image API. Video coordinates use the original video
   pixels after display rotation. Validation failures return an HTTP error.
   Errors after streaming begins are terminal objects with `type: "error"`,
   `status`, and `message`.
+- `GET /api/video-export/{token}` downloads the annotated H.264 MP4. The
+  silent export is available for up to 15 minutes. The service keeps at most
+  four exports of up to 50 MiB each. Treat the link as private.
 
 The API accepts JPEG, PNG, and WebP up to 10 MiB and 20 megapixels. It processes
 the first frame of an animated image. Open `http://127.0.0.1:8000/docs` to try
@@ -65,12 +73,18 @@ curl.exe -F "file=@public/assets/many-potholes-on-road.webp" -F "confidence=0.45
 ```
 
 Video limits are **25 MiB, 60 seconds, 60 fps, 3,600 decoded frames, and up to
-1920 × 1080 pixels** in landscape or portrait. The sample limit is **30 in
+1920 × 1080 pixels** in landscape or portrait. The sample limit is **40 in
 Auto or 60 in Manual**. Choose Auto, shorten the clip, or increase Manual Frame
 Skip if its sample count is too high. Run a single
 API worker to enforce the one-video-at-a-time limit for the service. The video
 processor loads its own CPU copy of the model and is stopped on disconnect
-or after the **90-second** processing deadline. Uploaded files are temporary.
+or after the **120-second** processing deadline. Completed scan results are
+returned even if the annotated export times out. The player uses tracked IDs
+to fill short gaps. Long sample gaps can show brief periods without boxes.
+Track counts are estimates. They can change if a pothole is lost and found
+again. Video inference uses the clip’s longest side up to an 800-pixel target.
+Summary cards are generated locally from scan statistics. Uploaded files and
+exports are temporary.
 
 ```sh
 curl.exe -N -F "file=@road-clip.mp4" -F "confidence=0.45" -F "frame_skip=2" http://127.0.0.1:8000/api/detect-video

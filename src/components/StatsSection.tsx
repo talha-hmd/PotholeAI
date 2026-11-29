@@ -93,8 +93,7 @@ export const StatsSection: React.FC = () => {
           className="text-[15px] md:text-[16px] font-[360] text-center leading-[22px] md:leading-6 tracking-[-0.15px] md:tracking-[-0.16px] max-w-[340px] md:max-w-[600px]"
           style={{ color: 'color(display-p3 0.4155 0.4471 0.5105)' }}
         >
-          YOLO26m validation · Best epoch 97/100 · 800 px training size.
-          Recall 72.48%, mAP@50–95 49.79%, peak F1 0.76 at confidence 0.385.
+          YOLO26m evaluation · 800 px training size.
         </motion.p>
       </div>
 
@@ -102,24 +101,24 @@ export const StatsSection: React.FC = () => {
       <div className="mt-[44px] md:mt-[68px] w-full max-w-[1000px]">
         <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[#d1d5dc]">
           <AnimatedStat
-            target={78.88}
-            decimals={2}
+            target={77.7}
+            decimals={1}
             suffix="%"
-            label="validation mAP@50"
+            label="mAP@50"
             delay={0.05}
           />
           <AnimatedStat
-            target={79.21}
-            decimals={2}
+            target={84.9}
+            decimals={1}
             suffix="%"
-            label="validation precision"
+            label="precision"
             delay={0.18}
           />
           <AnimatedStat
-            target="CPU"
-            decimals={0}
-            suffix=""
-            label="image and video detection"
+            target={74.3}
+            decimals={1}
+            suffix="%"
+            label="F1 Score"
             delay={0.3}
           />
         </div>

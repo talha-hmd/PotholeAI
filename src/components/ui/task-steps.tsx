@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 
 const POP = { type: "spring", stiffness: 640, damping: 22, mass: 0.7 } as const;
@@ -16,6 +17,7 @@ export type TaskStep = {
   id: string;
   label: string;
   meta?: string;
+  description?: string;
 };
 
 export type TaskStepStatus = "pending" | "active" | "done" | "error";
@@ -122,6 +124,32 @@ export function TaskSteps({
 }: TaskStepsProps) {
   const { rows, complete, sentence } = useTaskSteps({ steps, current, failed });
   const reduced = useReducedMotion() === true;
+  const tooltipId = useId();
+  const [tooltip, setTooltip] = useState<{ id: string; text: string; x: number; y: number; above: boolean }>();
+  const showTooltip = (id: string, text: string, row: HTMLElement) => {
+    const rect = row.getBoundingClientRect();
+    const above = rect.top > 100;
+    setTooltip({
+      id, text, above, x: Math.max(8, Math.min(rect.left, window.innerWidth - 256)),
+      y: above ? rect.top - 5 : rect.bottom + 5,
+    });
+  };
+  useEffect(() => {
+    if (!tooltip) return;
+    const dismiss = () => setTooltip(undefined);
+    const dismissOutside = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && !target.closest(`[aria-describedby="${tooltipId}"]`)) dismiss();
+    };
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    document.addEventListener("pointerdown", dismissOutside, true);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+      document.removeEventListener("pointerdown", dismissOutside, true);
+    };
+  }, [tooltip, tooltipId]);
 
   const [spoken, setSpoken] = useState("");
   useEffect(() => {
@@ -147,6 +175,31 @@ export function TaskSteps({
             <li
               key={row.id}
               aria-current={row.status === "active" ? "step" : undefined}
+              aria-describedby={tooltip?.id === row.id ? tooltipId : undefined}
+              tabIndex={row.description ? 0 : undefined}
+              onPointerEnter={(event) => {
+                if (row.description && event.pointerType !== "touch") {
+                  showTooltip(row.id, row.description, event.currentTarget);
+                }
+              }}
+              onPointerLeave={(event) => {
+                if (event.pointerType !== "touch") setTooltip(undefined);
+              }}
+              onPointerUp={(event) => {
+                if (row.description && event.pointerType === "touch") {
+                  showTooltip(row.id, row.description, event.currentTarget);
+                }
+              }}
+              onFocus={(event) => {
+                if (row.description) showTooltip(row.id, row.description, event.currentTarget);
+              }}
+              onBlur={() => setTooltip(undefined)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && tooltip) {
+                  event.stopPropagation();
+                  setTooltip(undefined);
+                }
+              }}
               className="flex h-8 items-center gap-2.5 px-1"
             >
               <span className="relative grid size-4 shrink-0 place-items-center">
@@ -237,6 +290,27 @@ export function TaskSteps({
           );
         })}
       </ol>
+      {typeof document !== "undefined" && createPortal(
+        <AnimatePresence>
+          {tooltip && (
+            <div className="pointer-events-none fixed z-[300] w-[248px] max-w-[calc(100vw-16px)]"
+              style={{ left: tooltip.x, top: tooltip.y, transform: tooltip.above ? "translateY(-100%)" : undefined }}>
+              <motion.div
+                id={tooltipId}
+                role="tooltip"
+                initial={{ opacity: 0, y: reduced ? 0 : 3 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: reduced ? 0 : 0.16 }}
+                className="rounded-md bg-black px-3 py-2 text-xs leading-relaxed text-white shadow-md"
+              >
+                {tooltip.text}
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
       <span role="status" className="sr-only">
         {spoken}
       </span>
