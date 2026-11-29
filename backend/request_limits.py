@@ -1,8 +1,11 @@
 import math
+import os
 from time import monotonic
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from .scan_resources import acquire_scan_lock
 
 
 SCAN_PATHS = frozenset({"/api/detect", "/api/detect-video"})
@@ -10,7 +13,7 @@ WINDOW_SECONDS = 60
 
 
 class ScanLimits:
-    """Bound upload admission for the single API worker before multipart parsing."""
+    """Rate-limit uploads and serialize heavy scans before multipart parsing."""
 
     def __init__(self, app: ASGIApp, per_ip: int, total: int) -> None:
         if per_ip < 1 or total < 1:
@@ -21,7 +24,6 @@ class ScanLimits:
         self.reset_at = 0.0
         self.counts: dict[str, int] = {}
         self.count = 0
-        self.active: set[str] = set()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -50,20 +52,27 @@ class ScanLimits:
                 status_code=429,
                 headers={"Retry-After": str(retry)},
             )
-        elif path in self.active:
-            response = JSONResponse(
-                {"detail": "Another scan of this type is in progress. Try again shortly."},
-                status_code=429,
-                headers={"Retry-After": "2"},
-            )
         else:
-            # There is no await between checking and reserving admission.
-            self.counts[address] = count + 1
-            self.count += 1
-            self.active.add(path)
             try:
-                await self.app(scope, receive, send)
-            finally:
-                self.active.remove(path)
-            return
+                lock = acquire_scan_lock()
+            except OSError:
+                response = JSONResponse(
+                    {"detail": "Scan resources are temporarily unavailable. Try again shortly."},
+                    status_code=503,
+                    headers={"Retry-After": "2"},
+                )
+            else:
+                if lock is not None:
+                    self.counts[address] = count + 1
+                    self.count += 1
+                    try:
+                        await self.app(scope, receive, send)
+                    finally:
+                        os.close(lock)
+                    return
+                response = JSONResponse(
+                    {"detail": "Another scan is in progress. Wait for it to finish, then retry."},
+                    status_code=429,
+                    headers={"Retry-After": "2"},
+                )
         await response(scope, receive, send)

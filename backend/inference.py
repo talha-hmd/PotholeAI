@@ -18,6 +18,11 @@ class DetectionResult(BaseModel):
     detections: list[Detection]
 
 
+class ImageScanResult(DetectionResult):
+    stats: dict[str, int | float | None]
+    summary: list[dict[str, str]]
+
+
 def load_model(model_path: Path):
     if model_path.suffix.lower() != ".pt" or not model_path.is_file():
         raise ValueError("MODEL_PATH must point to a local .pt checkpoint.")

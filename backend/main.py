@@ -4,6 +4,7 @@ from asyncio import Lock as AsyncLock
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Annotated
 
@@ -12,9 +13,12 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, Response, Uploa
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageOps, UnidentifiedImageError
 from PIL.Image import open as open_image
-from .inference import DetectionResult, load_model, predict
+from .inference import ImageScanResult, load_model, predict
 from .request_limits import ScanLimits
+from .scan_resources import IMAGE_HEADROOM, LOW_MEMORY_MESSAGE, is_memory_error, require_memory
+from .scan_stats import image_stats, image_summary
 from .video import router as video_router
+from .video_export import VideoExports
 
 BACKEND_DIR = Path(__file__).resolve().parent
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -36,7 +40,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.model_path = model_path.resolve()
     except Exception:
         logger.exception("Could not load the YOLO checkpoint.")
-    yield
+    with TemporaryDirectory(prefix="potholeai-exports-") as folder:
+        app.state.video_exports = VideoExports(folder)
+        try:
+            yield
+        finally:
+            app.state.video_exports.close()
 
 
 app = FastAPI(title="PotholeAI", lifespan=lifespan)
@@ -96,7 +105,7 @@ def detect(
     request: Request,
     file: Annotated[UploadFile, File(description="One JPEG, PNG, or WebP image")],
     confidence: Annotated[float, Form(ge=0, le=1)] = 0.45,
-) -> DetectionResult:
+) -> ImageScanResult:
     model = request.app.state.model
     if model is None:
         raise HTTPException(status_code=503, detail="Model is not ready.")
@@ -106,5 +115,13 @@ def detect(
         raise HTTPException(status_code=413, detail="Image exceeds 10 MiB.")
 
     # Ultralytics reuses a mutable predictor across calls.
-    with inference_lock, decode_image(file) as image:
-        return predict(model, image, confidence)
+    try:
+        require_memory(IMAGE_HEADROOM)
+        with inference_lock, decode_image(file) as image:
+            result = predict(model, image, confidence)
+    except Exception as error:
+        if not is_memory_error(error):
+            raise
+        raise HTTPException(503, LOW_MEMORY_MESSAGE, headers={"Retry-After": "5"}) from error
+    stats = image_stats(result)
+    return ImageScanResult(**result.model_dump(), stats=stats, summary=image_summary(result, stats))
