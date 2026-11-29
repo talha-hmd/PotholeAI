@@ -29,7 +29,7 @@ from .scan_resources import (
     is_memory_error, require_memory, require_worker_memory,
 )
 from .scan_stats import video_summary
-from .video_export import bridge_short_gaps, display_pixels, write_annotated_video
+from .video_export import display_pixels, stabilize_overlays, write_annotated_video
 
 MAX_VIDEO_BYTES = 25 * 1024 * 1024
 MAX_DURATION = 60
@@ -178,21 +178,25 @@ def track_frame(model, tracker, pixels, confidence, imgsz):
     boxes = result.boxes.cpu().numpy()
     tracks = {int(track[-1]): track for track in tracker.update(boxes, pixels)}
     height, width = pixels.shape[:2]
-    detections = []
+    detections, observations = [], []
     for index, score in enumerate(boxes.conf):
-        if score < confidence:
-            continue
         track = tracks.get(index)
+        if score < confidence and track is None:
+            continue
         coords = track[:4] if track is not None else boxes.xyxy[index]
         x1, y1, x2, y2 = coords
         cls = int(boxes.cls[index])
-        detections.append({
+        detection = {
             "class_id": cls, "class_name": result.names[cls], "confidence": float(score),
             "bbox": [float(max(0, min(bound, value))) for value, bound in
                      zip((x1, y1, x2, y2), (width, height, width, height), strict=True)],
             "track_id": int(track[4]) if track is not None else None,
-        })
-    return detections
+        }
+        if score >= confidence:
+            detections.append(detection)
+        if track is not None:
+            observations.append({**detection, "measured_bbox": boxes.xyxy[index].tolist()})
+    return detections, observations
 
 
 def video_worker(
@@ -215,7 +219,7 @@ def video_worker(
             from ultralytics.trackers.bot_sort import BOTSORT
 
             # Keep one tracker per upload. Weak detections may help match an existing ID
-            # but only detections meeting the requested threshold appear in the results.
+            # but only detections meeting the requested threshold contribute to results.
             tracker = BOTSORT(Namespace(
                 track_high_thresh=confidence, track_low_thresh=min(0.10, confidence / 2),
                 new_track_thresh=confidence, track_buffer=max(2, round(0.45 * float(info.fps) / info.frame_interval)),
@@ -224,6 +228,7 @@ def video_worker(
             ))
             imgsz = min(max(info.width, info.height), 800)
             frames = []
+            tracked_observations = []
             with open_video(path, format_name) as container:
                 stream = decoder(container)
                 for index, frame in enumerate(container.decode(stream)):
@@ -232,11 +237,12 @@ def video_worker(
                         continue
                     require_worker_memory(WORKER_HEADROOM)
                     pixels = display_pixels(frame, info.rotation)
-                    detections = track_frame(model, tracker, pixels, confidence, imgsz)
+                    detections, observations = track_frame(model, tracker, pixels, confidence, imgsz)
                     frames.append({
                         "timestamp": timestamp,
                         "detections": detections,
                     })
+                    tracked_observations.append(observations)
                     sender.send({**progress, "processed": len(frames)})
                     if len(frames) == total:
                         break
@@ -257,7 +263,7 @@ def video_worker(
                 if detections else None,
             }
             stats["damage_frame_percent"] = round(100 * stats["frames_with_damage"] / total)
-            bridge_short_gaps(frames)
+            stabilize_overlays(frames, info, tracked_observations)
             result = {
                 "width": info.width,
                 "height": info.height,
